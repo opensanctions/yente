@@ -1,6 +1,6 @@
 services:
   index:
-    image: docker.elastic.co/elasticsearch/elasticsearch:9.4.2
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.4.10
     expose:
       - "9200"
     ports:
