@@ -15,7 +15,7 @@ from yente import settings
 from yente.data import refresh_catalog
 from yente.data.entity import Entity
 from yente.data.metrics import update_metrics
-from yente.exc import YenteError
+from yente.exc import QueryTermTooLongError, YenteError
 from yente.logs import get_logger
 from yente.middleware import (
     MaxURLLengthMiddleware,
@@ -128,6 +128,12 @@ async def search_provider_error_handler(
     return JSONResponse(status_code=status, content={"detail": str(exc)})
 
 
+async def query_term_too_long_handler(
+    req: Request, exc: QueryTermTooLongError
+) -> Response:
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
 async def validation_error_handler(req: Request, exc: ValidationError) -> Response:
     log.warning(f"Validation error: {exc}")
     body = {"detail": exc.title, "errors": exc.errors()}
@@ -138,6 +144,7 @@ HANDLERS: dict[type[Exception] | int, ExceptionHandler] = {
     ValidationError: validation_error_handler,
     YenteError: yente_error_handler,
     SearchProviderError: search_provider_error_handler,
+    QueryTermTooLongError: query_term_too_long_handler,
     InvalidData: ftm_error_handler,
 }
 

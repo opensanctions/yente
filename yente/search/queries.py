@@ -22,6 +22,7 @@ from yente.data.util import (
     entity_weak_names,
     index_symbols,
 )
+from yente.exc import QueryTermTooLongError
 from yente.logs import get_logger
 from yente.search.mapping import (
     ADDRESS_TOKENS_FIELD,
@@ -99,6 +100,8 @@ MAX_JOINED_NAMES = 65536
 # Score an address adds when a candidate shares all of its tokens, at the average
 # IDF of those tokens; see address_query.
 ADDRESS_BOOST = 1.0
+# Elasticsearch rejects a query with a term longer than this many bytes (UTF-8).
+MAX_TERM_BYTES = 32766
 
 
 class Operator(enum.StrEnum):
@@ -106,12 +109,24 @@ class Operator(enum.StrEnum):
     OR = "OR"
 
 
+def check_term_length(field: str, value: str | bool | float) -> None:
+    if isinstance(value, str) and len(value.encode("utf-8")) > MAX_TERM_BYTES:
+        raise QueryTermTooLongError(
+            f"Value for {field} is too long: {value[:20]!r}... "
+            f"(maximum: {MAX_TERM_BYTES} bytes)"
+        )
+
+
 def tq(field: str, value: str | bool, boost: float = 1.0) -> Clause:
+    check_term_length(field, value)
     return {"term": {field: {"value": value, "boost": boost}}}
 
 
 def tqs(field: str, values: Iterable[str | bool | float], boost: float = 1.0) -> Clause:
-    return {"terms": {field: list(values), "boost": boost}}
+    values = list(values)
+    for value in values:
+        check_term_length(field, value)
+    return {"terms": {field: values, "boost": boost}}
 
 
 def filter_query(
