@@ -7,3 +7,7 @@ class YenteError(Exception):
 
 class YenteConfigError(YenteError):
     """Errors resulting from misconfiguration of Yente."""
+
+
+class QueryTermTooLongError(Exception):
+    """A search term is too long for Elasticsearch."""

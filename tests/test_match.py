@@ -358,3 +358,12 @@ def test_match_candidate_search_skips_total():
     res = resp.json()["responses"]["q"]
     assert res["total"]["value"] == len(res["results"])
     assert len(res["results"]) > 0
+
+
+@pytest.mark.usefixtures("zala_test_dataset")
+@pytest.mark.parametrize("name", ["z" * 33000, "ا" * 17000])
+def test_match_term_too_long(name):
+    query = {"queries": {"q": {"schema": "Person", "properties": {"name": [name]}}}}
+    resp = client.post("/match/zala", json=query)
+    assert resp.status_code == 400, resp.text
+    assert "too long" in resp.json()["detail"], resp.text
