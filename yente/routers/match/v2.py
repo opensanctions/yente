@@ -1,6 +1,6 @@
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.models import Example
 from followthemoney import model
@@ -11,7 +11,11 @@ from followthemoney.dataset import (
     validate_query,
 )
 from followthemoney.exc import InvalidDatasetQuery
-from nomenklatura.matching.types import ScoringConfig
+from nomenklatura.matching.types import (
+    HeuristicAlgorithm,
+    ScoringAlgorithm,
+    ScoringConfig,
+)
 
 from yente import settings
 from yente.data import get_catalog
@@ -21,6 +25,7 @@ from yente.data.manifest import Catalog
 from yente.data.match_v2 import (
     EntityMatches,
     EntityMatchQuery,
+    MatcherOptions,
     QueryEntity,
     RequestWarning,
 )
@@ -28,10 +33,9 @@ from yente.logs import get_logger
 from yente.routers.match import (
     build_match_query,
     candidate_count,
-    get_algorithm,
     score_candidates,
 )
-from yente.routers.util import ProviderDep
+from yente.routers.util import ProviderDep, find_algorithm
 from yente.search.queries import FilterSpec
 
 log = get_logger(__name__)
@@ -164,20 +168,25 @@ def check_query_entity(
 
 
 def parse_dataset_query(datasets: DatasetQuery) -> DatasetQuery:
-    """The request's dataset query, parsed. A query that doesn't parse is a
-    malformed request (400). In the parsed form, a string is a single dataset
-    name or tag."""
+    """The request's dataset query, parsed. In the parsed form, a string is a
+    single dataset name or tag."""
     try:
         query = parse_query(datasets) if isinstance(datasets, str) else datasets
         validate_query(query)
     except InvalidDatasetQuery as exc:
-        raise HTTPException(400, detail=f"Invalid dataset query: {exc}")
+        error = RequestWarning(
+            type="invalid_dataset_query",
+            loc=["body", "filters", "datasets"],
+            msg=f"Invalid dataset query: {exc}",
+            input=datasets,
+        )
+        raise RequestValidationError([error.model_dump()])
     return query
 
 
 def resolve_datasets(catalog: Catalog, query: DatasetQuery) -> set[Dataset]:
     """The leaf datasets selected by a parsed dataset query. A dataset that
-    isn't in the catalog is an invalid value (422).
+    isn't in the catalog is an error.
 
     settings.DEFAULT_DATASET isn't validated against the catalog, so this also
     fails when it names a dataset that isn't in the catalog.
@@ -194,6 +203,49 @@ def resolve_datasets(catalog: Catalog, query: DatasetQuery) -> set[Dataset]:
             "input": query,
         }
         raise RequestValidationError([error])
+
+
+def get_matcher_algorithm(name: str) -> type[ScoringAlgorithm]:
+    """The scoring algorithm named by matcher.name."""
+    algorithm = find_algorithm(name)
+    if algorithm is None:
+        error = RequestWarning(
+            type="unknown_algorithm",
+            loc=["body", "matcher", "name"],
+            msg=f"Unknown algorithm: {name!r}",
+            input=name,
+        )
+        raise RequestValidationError([error.model_dump()])
+    return algorithm
+
+
+def check_matcher_options(
+    algorithm: type[ScoringAlgorithm], matcher: MatcherOptions
+) -> None:
+    """Check that the matcher's weights and config keys are ones the algorithm
+    supports."""
+    loc: list[str | int] = ["body", "matcher"]
+    features: set[str] = set()
+    if issubclass(algorithm, HeuristicAlgorithm):
+        features = {f.name for f in algorithm.features}
+    for name, weight in matcher.weights.items():
+        if name not in features:
+            error = RequestWarning(
+                type="unknown_weight",
+                loc=[*loc, "weights", name],
+                msg=f"Unknown feature for {algorithm.NAME}: {name!r}",
+                input=weight,
+            )
+            raise RequestValidationError([error.model_dump()])
+    for name, value in matcher.config.items():
+        if name not in algorithm.CONFIG:
+            error = RequestWarning(
+                type="unknown_config",
+                loc=[*loc, "config", name],
+                msg=f"Unknown configuration parameter for {algorithm.NAME}: {name!r}",
+                input=value,
+            )
+            raise RequestValidationError([error.model_dump()])
 
 
 @router.post(
@@ -299,7 +351,8 @@ async def match(
         datasets_query = parse_dataset_query(filters.datasets)
     datasets = resolve_datasets(catalog, datasets_query)
     weights, config = match.matcher.weights, match.matcher.config
-    algorithm = get_algorithm(match.matcher.name, config)
+    algorithm = get_matcher_algorithm(match.matcher.name)
+    check_matcher_options(algorithm, match.matcher)
     topic_filters: list[FilterSpec] = [("topics", t) for t in filters.topics]
 
     entity, query = build_match_query(

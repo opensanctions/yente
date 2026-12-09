@@ -9,10 +9,11 @@ from structlog.testing import capture_logs
 from yente import settings
 from yente.data.manifest import Manifest
 from yente.data.match_v2 import EntityMatchQuery
-from yente.routers.match import get_algorithm
 from yente.routers.match.v2 import (
     MATCH_EXAMPLES,
+    check_matcher_options,
     check_query_entity,
+    get_matcher_algorithm,
     parse_dataset_query,
 )
 from yente.search.indexer import update_index
@@ -137,10 +138,17 @@ def test_matcher_config():
         assert call_kwargs["config"].config.get("nm_number_mismatch") == 0.4
     assert resp.status_code == 200, resp.text
 
-    body["matcher"] = {"config": {"invalid_option": 0.4}}
+    body["matcher"] = {"name": "logic-v2", "config": {"invalid_option": 0.4}}
     resp = post(body)
-    assert resp.status_code == 400, resp.text
-    assert "invalid_option" in resp.json()["detail"]
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == [
+        {
+            "type": "unknown_config",
+            "loc": ["body", "matcher", "config", "invalid_option"],
+            "msg": "Unknown configuration parameter for logic-v2: 'invalid_option'",
+            "input": 0.4,
+        }
+    ]
 
 
 @pytest.mark.usefixtures("match_v2_dataset")
@@ -154,10 +162,35 @@ def test_matcher_weights():
 
 
 @pytest.mark.usefixtures("match_v2_dataset")
+def test_unknown_weight():
+    body = {
+        "query": QUERY_PERSON,
+        "matcher": {"name": "logic-v2", "weights": {"address_match": 0.2, "nope": 1}},
+    }
+    resp = post(body)
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == [
+        {
+            "type": "unknown_weight",
+            "loc": ["body", "matcher", "weights", "nope"],
+            "msg": "Unknown feature for logic-v2: 'nope'",
+            "input": 1,
+        }
+    ]
+
+
+@pytest.mark.usefixtures("match_v2_dataset")
 def test_unknown_algorithm():
     resp = post({"query": QUERY_PERSON, "matcher": {"name": "nope"}})
-    assert resp.status_code == 400, resp.text
-    assert "Invalid algorithm" in resp.json()["detail"]
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == [
+        {
+            "type": "unknown_algorithm",
+            "loc": ["body", "matcher", "name"],
+            "msg": "Unknown algorithm: 'nope'",
+            "input": "nope",
+        }
+    ]
 
 
 @pytest.mark.usefixtures("match_v2_dataset")
@@ -422,8 +455,12 @@ def test_query_string_rejected():
 @pytest.mark.usefixtures("match_v2_dataset")
 def test_malformed_dataset_query(datasets, detail):
     resp = post({"query": QUERY_PERSON, "filters": {"datasets": datasets}})
-    assert resp.status_code == 400, resp.text
-    assert detail in resp.json()["detail"]
+    assert resp.status_code == 422
+    [error] = resp.json()["detail"]
+    assert error["type"] == "invalid_dataset_query"
+    assert error["loc"] == ["body", "filters", "datasets"]
+    assert detail in error["msg"]
+    assert error["input"] == datasets
 
 
 @pytest.mark.parametrize(
@@ -565,8 +602,8 @@ def test_match_examples(name):
     assert warnings == []
     if match.filters.datasets is not None:
         parse_dataset_query(match.filters.datasets)
-    algorithm = get_algorithm(match.matcher.name, match.matcher.config)
-    assert set(match.matcher.weights) <= {f.name for f in algorithm.features}
+    algorithm = get_matcher_algorithm(match.matcher.name)
+    check_matcher_options(algorithm, match.matcher)
 
 
 @pytest.mark.usefixtures("match_v2_dataset")
