@@ -80,7 +80,7 @@ MATCH_EXAMPLES: dict[str, Example] = {
                 "config": {"nm_number_mismatch": 0.4},
             },
             "filters": {
-                "datasets": "default -#list.pep",
+                "datasets": "default & #list.sanction",
                 "topics": ["sanction"],
                 "changed_since": "2026-01-01",
                 "exclude_entities": ["NK-abc123"],
@@ -241,22 +241,6 @@ async def match(
     }
     ```
 
-    The datasets to match against are selected using a
-    [dataset query](https://followthemoney.tech/docs/metadata/#dataset-query-dsl).
-    This is either a string such as `"default -#list.pep"`, or its structured
-    form: a list of dataset names, collection names and `#tag` selectors, or a
-    combination of them using `or`, `and` and `not`, e.g.
-    `{"and": ["default", {"not": "#list.pep"}]}`. If no datasets are given, the
-    `default` collection is used, unless the yente instance is configured otherwise.
-
-    The query entity is checked against the FollowTheMoney model: the schema must
-    be matchable, every property must exist in the schema, and every value must
-    be valid for the property's type, e.g. `1975-04-21` for a date. An invalid
-    request results in a 422 response indicating each problem and its location.
-    With `"invalid_values": "drop"`, invalid values are dropped instead, and each
-    is listed in the response `warnings` in the same form. Unknown properties are
-    still rejected, and so is a request with no valid values left.
-
     The response contains the scored results and the query entity as it was
     understood by the matcher:
 
@@ -276,6 +260,22 @@ async def match(
     * **Organization**: ``name``, ``country``, ``registrationNumber``, ``address``
     * **Company**: ``name``, ``jurisdiction``, ``registrationNumber``, ``address``,
       ``incorporationDate``
+
+    The datasets to match against are selected using a
+    [dataset query](https://followthemoney.tech/docs/metadata/#dataset-query-dsl).
+    This is either a string such as `"default & #list.sanction"`, or its structured
+    form: a list of dataset names, collection names and `#tag` selectors, or a
+    combination of them using `or`, `and` and `not`, e.g.
+    `{"and": ["default", {"not": "#list.pep"}]}`. If no datasets are given, the
+    `default` collection is used, unless the yente instance is configured otherwise.
+
+    The query entity is checked against the FollowTheMoney model: the schema must
+    be matchable, every property must exist in the schema, and every value must
+    be valid for the property's type, e.g. `1975-04-21` for a date. An invalid
+    request results in a 422 response indicating each problem and its location.
+    With `"invalid_values": "drop"`, invalid values are dropped instead, and each
+    is listed in the response `warnings` in the same form. Unknown properties are
+    still rejected, and so is a request with no valid values left.
 
     Each request is logged with the following fields. The query entity's
     property values and the results are not logged.

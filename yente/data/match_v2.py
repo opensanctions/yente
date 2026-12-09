@@ -87,7 +87,7 @@ class Filters(BaseModel):
         default=None,
         description=(
             "The datasets to match against, as a FollowTheMoney dataset query. "
-            "Either a string such as `default -#list.pep`, or the structured form: "
+            "Either a string such as `default & #list.sanction`, or the structured form: "
             "a list of dataset names, collection names and `#tag` selectors, "
             "or an `or`/`and`/`not` operator object. "
             "Defaults to the `default` collection, unless the yente instance is "
@@ -95,7 +95,7 @@ class Filters(BaseModel):
             "See https://followthemoney.tech/docs/metadata/#dataset-query-dsl"
         ),
         examples=[
-            "default -#list.pep",
+            "default & #list.sanction",
             ["#list.sanction"],
             {"and": ["default", {"not": "#list.pep"}]},
         ],
