@@ -169,6 +169,7 @@ class EntityMatchQuery(BaseModel):
     )
     limit: int = Field(
         settings.MATCH_PAGE,
+        ge=1,
         le=settings.MAX_MATCHES,
         title="Number of results to return",
     )

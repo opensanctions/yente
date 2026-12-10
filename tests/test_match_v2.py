@@ -413,6 +413,8 @@ def test_unknown_invalid_values_option():
         ),
         pytest.param({"threshold": 70}, ["body", "threshold"], id="threshold-above"),
         pytest.param({"threshold": -0.1}, ["body", "threshold"], id="threshold-below"),
+        pytest.param({"limit": 0}, ["body", "limit"], id="limit-zero"),
+        pytest.param({"limit": -1}, ["body", "limit"], id="limit-negative"),
         pytest.param({"cutoff": 0.5}, ["body", "cutoff"], id="cutoff"),
         pytest.param(
             {"limit": settings.MAX_MATCHES + 1}, ["body", "limit"], id="limit"
