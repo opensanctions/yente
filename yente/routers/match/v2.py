@@ -16,6 +16,7 @@ from nomenklatura.matching.types import (
     ScoringAlgorithm,
     ScoringConfig,
 )
+from pydantic_core import ErrorDetails
 
 from yente import settings
 from yente.data import get_catalog
@@ -27,7 +28,7 @@ from yente.data.match_v2 import (
     EntityMatchQuery,
     MatcherOptions,
     QueryEntity,
-    RequestWarning,
+    ValidationErrorResponse,
 )
 from yente.logs import get_logger
 from yente.routers.match import (
@@ -97,12 +98,12 @@ MATCH_EXAMPLES: dict[str, Example] = {
 def no_query_params(request: Request) -> None:
     """All options go in the request body, so reject any in the query string."""
     errors = [
-        {
-            "type": "extra_forbidden",
-            "loc": ("query", name),
-            "msg": "Extra inputs are not permitted; options go in the request body",
-            "input": value,
-        }
+        ErrorDetails(
+            type="extra_forbidden",
+            loc=("query", name),
+            msg="Extra inputs are not permitted; options go in the request body",
+            input=value,
+        )
         for name, value in request.query_params.multi_items()
     ]
     if errors:
@@ -111,7 +112,7 @@ def no_query_params(request: Request) -> None:
 
 def check_query_entity(
     entity: QueryEntity, drop_invalid: bool
-) -> tuple[QueryEntity, list[RequestWarning]]:
+) -> tuple[QueryEntity, list[ErrorDetails]]:
     """Check the query entity against the FollowTheMoney model.
 
     Unknown properties and values that the property's type can't parse are
@@ -119,27 +120,27 @@ def check_query_entity(
     warnings. The entity is returned without the invalid values.
     If no valid values are left, the invalid values are treated as errors.
     """
-    loc: list[str | int] = ["body", "query"]
+    loc: tuple[str | int, ...] = ("body", "query")
     schema = model.get(entity.schema_)
     if schema is None or not (schema.matchable or schema.name == settings.BASE_SCHEMA):
         reason = "Unknown" if schema is None else "Non-matchable"
-        error = RequestWarning(
+        error = ErrorDetails(
             type="invalid_schema",
-            loc=[*loc, "schema"],
+            loc=(*loc, "schema"),
             msg=f"{reason} schema: {entity.schema_!r}",
             input=entity.schema_,
         )
-        raise RequestValidationError([error.model_dump()])
+        raise RequestValidationError([error])
 
-    problems: list[RequestWarning] = []  # warnings or errors
+    problems: list[ErrorDetails] = []  # warnings or errors
     properties: dict[str, list[str]] = {}
     for name, values in entity.properties.items():
         prop = schema.get(name)
         if prop is None:
             problems.append(
-                RequestWarning(
+                ErrorDetails(
                     type="unknown_property",
-                    loc=[*loc, "properties", name],
+                    loc=(*loc, "properties", name),
                     msg=f"Unknown property for {schema.name}: {name!r}",
                     input=values,
                 )
@@ -150,19 +151,19 @@ def check_query_entity(
             # like "Russia" for a country are accepted.
             if prop.type.clean_text(value, fuzzy=True, format=prop.format) is None:
                 problems.append(
-                    RequestWarning(
+                    ErrorDetails(
                         type="invalid_value",
-                        loc=[*loc, "properties", name, index],
+                        loc=(*loc, "properties", name, index),
                         msg=f"Invalid {prop.type.label.lower()} value: {value!r}",
                         input=value,
                     )
                 )
             else:
                 properties.setdefault(name, []).append(value)
-    non_droppable = any(p.type != "invalid_value" for p in problems)
+    non_droppable = any(p["type"] != "invalid_value" for p in problems)
     if problems and (not drop_invalid or non_droppable or not properties):
         # Report every problem, not just the ones that can't be dropped.
-        raise RequestValidationError([p.model_dump() for p in problems])
+        raise RequestValidationError(problems)
     checked = QueryEntity(schema=entity.schema_, properties=properties)
     return checked, problems
 
@@ -174,13 +175,13 @@ def parse_dataset_query(datasets: DatasetQuery) -> DatasetQuery:
         query = parse_query(datasets) if isinstance(datasets, str) else datasets
         validate_query(query)
     except InvalidDatasetQuery as exc:
-        error = RequestWarning(
+        error = ErrorDetails(
             type="invalid_dataset_query",
-            loc=["body", "filters", "datasets"],
+            loc=("body", "filters", "datasets"),
             msg=f"Invalid dataset query: {exc}",
             input=datasets,
         )
-        raise RequestValidationError([error.model_dump()])
+        raise RequestValidationError([error])
     return query
 
 
@@ -196,12 +197,12 @@ def resolve_datasets(catalog: Catalog, query: DatasetQuery) -> set[Dataset]:
     except InvalidDatasetQuery as exc:
         # The query is well-formed, so evaluating it only fails on an unknown
         # dataset.
-        error = {
-            "type": "unknown_dataset",
-            "loc": ("body", "filters", "datasets"),
-            "msg": str(exc),
-            "input": query,
-        }
+        error = ErrorDetails(
+            type="unknown_dataset",
+            loc=("body", "filters", "datasets"),
+            msg=str(exc),
+            input=query,
+        )
         raise RequestValidationError([error])
 
 
@@ -209,13 +210,13 @@ def get_matcher_algorithm(name: str) -> type[ScoringAlgorithm]:
     """The scoring algorithm named by matcher.name."""
     algorithm = find_algorithm(name)
     if algorithm is None:
-        error = RequestWarning(
+        error = ErrorDetails(
             type="unknown_algorithm",
-            loc=["body", "matcher", "name"],
+            loc=("body", "matcher", "name"),
             msg=f"Unknown algorithm: {name!r}",
             input=name,
         )
-        raise RequestValidationError([error.model_dump()])
+        raise RequestValidationError([error])
     return algorithm
 
 
@@ -224,28 +225,28 @@ def check_matcher_options(
 ) -> None:
     """Check that the matcher's weights and config keys are ones the algorithm
     supports."""
-    loc: list[str | int] = ["body", "matcher"]
+    loc: tuple[str | int, ...] = ("body", "matcher")
     features: set[str] = set()
     if issubclass(algorithm, HeuristicAlgorithm):
         features = {f.name for f in algorithm.features}
     for name, weight in matcher.weights.items():
         if name not in features:
-            error = RequestWarning(
+            error = ErrorDetails(
                 type="unknown_weight",
-                loc=[*loc, "weights", name],
+                loc=(*loc, "weights", name),
                 msg=f"Unknown feature for {algorithm.NAME}: {name!r}",
                 input=weight,
             )
-            raise RequestValidationError([error.model_dump()])
+            raise RequestValidationError([error])
     for name, value in matcher.config.items():
         if name not in algorithm.CONFIG:
-            error = RequestWarning(
+            error = ErrorDetails(
                 type="unknown_config",
-                loc=[*loc, "config", name],
+                loc=(*loc, "config", name),
                 msg=f"Unknown configuration parameter for {algorithm.NAME}: {name!r}",
                 input=value,
             )
-            raise RequestValidationError([error.model_dump()])
+            raise RequestValidationError([error])
 
 
 @router.post(
@@ -256,6 +257,7 @@ def check_matcher_options(
     dependencies=[Depends(no_query_params)],
     responses={
         400: {"model": ErrorResponse, "description": "Invalid query"},
+        422: {"model": ValidationErrorResponse, "description": "Invalid request"},
         500: {"model": ErrorResponse, "description": "Server error"},
     },
 )
@@ -328,6 +330,21 @@ async def match(
     With `"invalid_values": "drop"`, invalid values are dropped instead, and each
     is listed in the response `warnings` in the same form. Unknown properties are
     still rejected, and so is a request with no valid values left.
+
+    Each problem in a 422 response, and each warning, has these fields:
+
+    * `type`: the kind of problem
+    * `loc`: where the problem is in the request, as a path, starting with
+      `body` for the request body or `query` for the query string.
+    * `msg`: a description of the problem that can be shown to users.
+    * `input`: the value that caused the problem.
+
+    Some problems also have a `ctx` with more details, such as the limit that
+    a value exceeded.
+
+    For example, if the query entity is built from a form, a problem whose `loc`
+    starts with `["body", "query", "properties", ...]` is about the property named
+    next, so its `msg` can be shown beside the form field that populated that property.
 
     Each request is logged with the following fields. The query entity's
     property values and the results are not logged.

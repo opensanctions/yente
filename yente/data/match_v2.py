@@ -8,6 +8,7 @@ from pydantic import (
     Field,
     StringConstraints,
 )
+from pydantic_core import ErrorDetails
 
 from yente import settings
 from yente.data.common import (
@@ -130,16 +131,19 @@ class Filters(BaseModel):
     )
 
 
-class RequestWarning(BaseModel):
-    """A problem with the request that was handled rather than rejected, shaped
-    like a validation error, with its location in the request."""
+INVALID_DATE_ERROR: ErrorDetails = {
+    "type": "...",
+    "loc": ("body", "query", "properties", "birthDate", 0),
+    "msg": "Invalid date value: 'yesterday'",
+    "input": "yesterday",
+}
 
-    type: str = Field(examples=["invalid_value"])
-    loc: list[str | int] = Field(
-        examples=[["body", "query", "properties", "birthDate", 0]]
-    )
-    msg: str = Field(examples=["Invalid date value: 'yesterday'"])
-    input: Any = None
+
+class ValidationErrorResponse(BaseModel):
+    """The response to an invalid request: the problems found, each with its
+    location in the request."""
+
+    detail: list[ErrorDetails] = Field(examples=[[INVALID_DATE_ERROR]])
 
 
 class EntityMatchQuery(BaseModel):
@@ -179,8 +183,9 @@ class EntityMatches(BaseModel):
     results: list[ScoredEntity]
     total: TotalSpec
     query: QueryEntity
-    warnings: list[RequestWarning] = Field(
+    warnings: list[ErrorDetails] = Field(
         default=[],
+        examples=[[INVALID_DATE_ERROR]],
         description=(
             "The query entity property values that were dropped because "
             "`invalid_values` is `drop`."
