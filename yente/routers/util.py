@@ -47,15 +47,21 @@ assert all(
 
 
 @cache
-def get_algorithm_by_name(name: str) -> type[ScoringAlgorithm]:
-    """Return the scoring algorithm class with the given name."""
+def find_algorithm(name: str) -> type[ScoringAlgorithm] | None:
+    """Return the scoring algorithm class with the given name, if there is one."""
     name_clean = name.lower().strip()
     if name_clean == "best":
         name_clean = settings.BEST_ALGORITHM
-    algorithm = None
     for a in ENABLED_ALGORITHMS:
         if a.NAME.lower() == name_clean:
             return a
+    return None
+
+
+def get_algorithm_by_name(name: str) -> type[ScoringAlgorithm]:
+    """Return the scoring algorithm class with the given name
+    or raise an HTTP 400."""
+    algorithm = find_algorithm(name)
     if algorithm is None:
         raise HTTPException(400, detail=f"Invalid algorithm: {name}")
     return algorithm
