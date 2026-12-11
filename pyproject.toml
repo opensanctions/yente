@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yente"
-version = "5.5.0"
+version = "5.6.0"
 description = "A simple and fast API service for querying FollowTheMoney data, including OpenSanctions."
 authors = [{ name = "OpenSanctions", email = "info@opensanctions.org" }]
 license = { file = "LICENSE" }
@@ -82,7 +82,7 @@ docs = [
 ]
 
 [tool.bumpversion]
-current_version = "5.5.0"
+current_version = "5.6.0"
 commit = true
 tag = true
 
