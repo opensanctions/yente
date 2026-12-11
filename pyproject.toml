@@ -12,7 +12,7 @@ readme = "README.md"
 dependencies = [
     "elasticsearch[async] == 9.4.1",
     "opensearch-py[async] == 3.2.0",
-    "uvicorn[standard] == 0.55.0",
+    "uvicorn[standard] == 0.56.0",
     "httpx[http2] == 0.28.1",
     # The speedups extra brings in aiodns and Brotli for the async search
     # clients. Gotta go fast.
