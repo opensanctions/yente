@@ -79,6 +79,16 @@ datasets:
       - sanctions
 ```
 
+### Dataset versions
+
+yente re-indexes a dataset when its version is newer than the version in the index. The version is also part of the index name. When a dataset gives no `version`, yente generates one when it loads the manifest, as a timestamp like `20220419103000`, from the first of these that is available:
+
+1. the dataset's `last_export`,
+2. for a `path` or `file://` URL, the file's modification time,
+3. the time the yente process started.
+
+So a dataset fetched from a URL without a `version` or `last_export`, like Example A above, is re-indexed only when yente starts. Its version changes with every new process, even if the data hasn't changed. When `yente reindex` is run as a scheduled job, each run is a new process, so such a dataset is fully re-indexed on every run. Give such a dataset a `version` that changes with its data, or load it via a catalog that does.
+
 ### Learn more
 
 * [FollowTheMoney documentation](https://followthemoney.tech/)

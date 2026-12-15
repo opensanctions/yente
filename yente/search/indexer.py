@@ -43,6 +43,12 @@ from yente.search.mapping import (
     NAME_VARIANTS_FIELD,
     make_entity_mapping,
 )
+from yente.search.scope_snapshot import (
+    ScopeSnapshot,
+    delete_orphaned_snapshots,
+    get_snapshot,
+    write_snapshot,
+)
 from yente.search.versions import (
     IndexInfo,
     build_index_name,
@@ -173,6 +179,22 @@ async def get_index_version(provider: SearchProvider, dataset: Dataset) -> str |
     return min(versions)
 
 
+async def backfill_snapshot(provider: SearchProvider, dataset: Dataset) -> None:
+    """Write the snapshot of a dataset's index if it was built before snapshots
+    were written. Only an index with the live catalog's version of the dataset
+    is backfilled, because a new dataset version comes with any change to the
+    datasets it contains."""
+    if dataset.model.version is None:
+        return
+    index = build_index_name(dataset.name, dataset.model.version)
+    if not await provider.exists_index_alias(settings.ENTITY_INDEX, index):
+        return
+    if await get_snapshot(provider, index) is not None:
+        return
+    log.info("Writing scope snapshot of existing index", index=index)
+    await write_snapshot(provider, ScopeSnapshot.from_dataset(index, dataset))
+
+
 async def index_entities(
     provider: SearchProvider, dataset: Dataset, force: bool, lock_session: LockSession
 ) -> None:
@@ -183,6 +205,7 @@ async def index_entities(
     if not updater.needs_update():
         if updater.dataset.model.load:
             log.info("No update needed", dataset=dataset.name, version=base_version)
+            await backfill_snapshot(provider, dataset)
         return
     log.info(
         "Indexing entities",
@@ -197,6 +220,7 @@ async def index_entities(
     next_index = build_index_name(dataset.name, updater.target_version)
     if not force and await provider.exists_index_alias(alias, next_index):
         log.info("Index is up to date.", index=next_index)
+        await backfill_snapshot(provider, dataset)
         return
 
     is_partial_reindex = updater.is_incremental and not force
@@ -292,6 +316,9 @@ async def index_entities(
     if dataset.model.last_export is not None:
         index_metadata["last_export"] = dataset.model.last_export.isoformat()
     await provider.set_index_metadata(next_index, index_metadata)
+    # Written before the index joins the alias, so that every index a search
+    # can reach has its snapshot.
+    await write_snapshot(provider, ScopeSnapshot.from_dataset(next_index, dataset))
 
     await provider.refresh(index=next_index)
     dataset_prefix = build_index_name_prefix(dataset.name)
@@ -318,9 +345,10 @@ async def index_entities(
 
 async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None:
     aliased = await provider.get_alias_indices(settings.ENTITY_INDEX)
+    all_indices = await provider.get_all_indices()
     # Maps each index to delete to the reason and, if the name parses, its info.
     to_delete: dict[str, tuple[str, IndexInfo | None]] = {}
-    for index in await provider.get_all_indices():
+    for index in all_indices:
         if not index.startswith(settings.ENTITY_INDEX):
             continue
         # The lock and audit log indices live in the same namespace and shouldn't be garbage collected
@@ -342,8 +370,15 @@ async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None
             message = f"Deleting index {index} due to non-scope dataset"
             to_delete[index] = (message, index_info)
 
-    if not to_delete:
-        return
+    if to_delete:
+        await delete_indices(provider, to_delete)
+    remaining = set(all_indices) - set(to_delete)
+    await delete_orphaned_snapshots(provider, remaining)
+
+
+async def delete_indices(
+    provider: SearchProvider, to_delete: dict[str, tuple[str, IndexInfo | None]]
+) -> None:
     if not settings.TESTING:
         # An in-flight search resolves the alias once and then reads the index
         # in its fetch phase. Deleting the index before that phase ends fails
