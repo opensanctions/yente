@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 import yente.data
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.loader import ChecksumError
 from yente.data.manifest import Catalog, Manifest
 from yente.data.updater import DatasetUpdater
@@ -40,7 +40,7 @@ async def test_updater(httpx_mock: Any) -> None:
         url="https://data.opensanctions.org/datasets/latest/index.json",
         content=(FIXTURES_PATH / "dataset/t1/index.json").read_bytes(),
     )
-    yente.data._catalog = await Catalog.load(
+    yente.data._available_catalog = await Catalog.load(
         Manifest.model_validate(
             {
                 "catalogs": [
@@ -53,7 +53,7 @@ async def test_updater(httpx_mock: Any) -> None:
             }
         )
     )
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     dataset = catalog.get("sanctions")
     assert dataset is not None
     updater = await DatasetUpdater.build(dataset, dataset.model.version)
@@ -126,7 +126,7 @@ async def test_updater_checksum_mismatch(httpx_mock: Any) -> None:
         url="https://data.opensanctions.org/datasets/latest/index.json",
         content=(FIXTURES_PATH / "dataset/t1/index.json").read_bytes(),
     )
-    yente.data._catalog = await Catalog.load(
+    yente.data._available_catalog = await Catalog.load(
         Manifest.model_validate(
             {
                 "catalogs": [
@@ -139,7 +139,7 @@ async def test_updater_checksum_mismatch(httpx_mock: Any) -> None:
             }
         )
     )
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     dataset = catalog.get("sanctions")
     assert dataset is not None
     assert dataset.model.entities_checksum is not None

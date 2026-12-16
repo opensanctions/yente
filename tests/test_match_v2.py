@@ -6,9 +6,14 @@ import pytest_asyncio
 from orjson import dumps
 from structlog.testing import capture_logs
 
+import yente.data
+import yente.routers.match.v2
+import yente.search.indexed_catalog
 from yente import settings
-from yente.data.manifest import Manifest
+from yente.data.dataset import Dataset
+from yente.data.manifest import Catalog, Manifest
 from yente.data.match_v2 import EntityMatchQuery
+from yente.provider import SearchProvider
 from yente.routers.match.v2 import (
     MATCH_EXAMPLES,
     check_matcher_options,
@@ -16,7 +21,13 @@ from yente.routers.match.v2 import (
     get_matcher_algorithm,
     parse_dataset_query,
 )
+from yente.search.indexed_catalog import IndexedCatalog
 from yente.search.indexer import update_index
+from yente.search.scope_snapshot import (
+    get_snapshot,
+    get_snapshot_index_name,
+    write_snapshot,
+)
 
 from .conftest import build_index_alias_name_for_fixture, client, patch_yente_catalog
 
@@ -498,6 +509,145 @@ def test_unknown_dataset(datasets):
 @pytest.mark.usefixtures("match_v2_dataset")
 def test_dataset_scope(filters, expected):
     assert sorted(result_ids({"query": QUERY_PERSON, "filters": filters})) == expected
+
+
+# An available catalog refreshed after the fixture was indexed: alpha was
+# removed, beta's tags changed, gamma was added, and the manifest collection
+# default contains beta and gamma.
+REFRESHED_MANIFEST = Manifest.model_validate(
+    {
+        "datasets": [
+            {"name": "beta", "tags": ["list.sanction"]},
+            {"name": "gamma", "tags": ["list.sanction"]},
+            {"name": "default", "children": ["beta", "gamma"]},
+        ]
+    }
+)
+
+
+def refreshed_catalog() -> Catalog:
+    catalog = Catalog(Dataset, {"datasets": REFRESHED_MANIFEST.datasets})
+    catalog.manifest = REFRESHED_MANIFEST
+    return catalog
+
+
+@pytest.mark.parametrize(
+    "filters,expected",
+    [
+        pytest.param({"datasets": ["alpha"]}, ["alpha-person"], id="removed"),
+        pytest.param({"datasets": ["#list.sanction"]}, ["alpha-person"], id="tag"),
+        # default resolves to the indexed beta. gamma isn't indexed.
+        pytest.param({"datasets": ["default"]}, ["beta-person"], id="collection"),
+    ],
+)
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_dataset_query_uses_indexed_catalog(monkeypatch, filters, expected):
+    monkeypatch.setattr(yente.data, "_available_catalog", refreshed_catalog())
+    body = {"query": QUERY_PERSON, "filters": filters}
+    assert sorted(result_ids(body)) == expected
+
+
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_dataset_query_of_dataset_not_indexed(monkeypatch):
+    monkeypatch.setattr(yente.data, "_available_catalog", refreshed_catalog())
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": ["gamma"]}})
+    assert resp.status_code == 422
+    [error] = resp.json()["detail"]
+    assert error["msg"] == "Unknown dataset: 'gamma'"
+
+
+@pytest_asyncio.fixture
+async def match_v2_without_snapshots(match_v2_dataset, search_provider: SearchProvider):
+    """The fixture's indexes, as if built before scope snapshots were written.
+    The snapshots are restored afterwards, since the indexes are reused."""
+    indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
+    snapshots = [await get_snapshot(search_provider, index) for index in indices]
+    await search_provider.bulk_index(
+        [
+            {"_op_type": "delete", "_index": get_snapshot_index_name(), "_id": index}
+            for index in indices
+        ]
+    )
+    yield
+    for snapshot in snapshots:
+        assert snapshot is not None
+        await write_snapshot(search_provider, snapshot)
+
+
+@pytest.mark.usefixtures("match_v2_without_snapshots")
+def test_dataset_query_without_snapshots():
+    with capture_logs() as logs:
+        resp = post({"query": QUERY_PERSON, "filters": {"datasets": ["alpha"]}})
+    assert resp.status_code == 422
+    events = [log["event"] for log in logs]
+    assert events.count("Index has no scope snapshot") == 2
+    # The manifest collection can be queried, but selects nothing.
+    assert result_ids({"query": QUERY_PERSON}) == []
+
+
+@pytest_asyncio.fixture
+async def outdated_indexed_catalog(
+    match_v2_dataset, monkeypatch, search_provider: SearchProvider
+):
+    """An indexed catalog built before beta's index joined the alias."""
+    indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
+    [alpha_index] = [index for index in indices if "-alpha-" in index]
+    snapshot = await get_snapshot(search_provider, alpha_index)
+    assert snapshot is not None
+    available = await yente.data.get_available_catalog()
+    outdated = IndexedCatalog((alpha_index,), available, [snapshot])
+    monkeypatch.setattr(yente.search.indexed_catalog, "_indexed_catalog", outdated)
+    yield outdated
+
+
+@pytest.mark.usefixtures("outdated_indexed_catalog")
+def test_search_repeated_when_index_joined_alias():
+    with capture_logs() as logs:
+        ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
+    # With the outdated catalog, default selects only alpha's datasets.
+    assert sorted(ids) == ["alpha-person", "beta-person"]
+    events = [log["event"] for log in logs]
+    assert events.count("Search ran against indexes not in the indexed catalog") == 1
+
+
+def test_request_fails_while_indexes_keep_changing(
+    outdated_indexed_catalog: IndexedCatalog, monkeypatch
+):
+    async def get_outdated(*args: Any) -> IndexedCatalog:
+        return outdated_indexed_catalog
+
+    monkeypatch.setattr(yente.routers.match.v2, "get_indexed_catalog", get_outdated)
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "The indexes changed while the request was served."
+
+
+@pytest_asyncio.fixture
+async def indexed_catalog_with_removed_index(
+    match_v2_dataset, monkeypatch, search_provider: SearchProvider
+):
+    """An indexed catalog built while an index, since removed, was behind the
+    alias."""
+    indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
+    snapshots = []
+    for index in indices:
+        snapshot = await get_snapshot(search_provider, index)
+        assert snapshot is not None
+        snapshots.append(snapshot)
+    available = await yente.data.get_available_catalog()
+    removed = f"{settings.ENTITY_INDEX}-removed-022a041103-1"
+    built = IndexedCatalog(tuple(sorted([*indices, removed])), available, snapshots)
+    monkeypatch.setattr(yente.search.indexed_catalog, "_indexed_catalog", built)
+    yield
+
+
+@pytest.mark.usefixtures("indexed_catalog_with_removed_index")
+def test_search_not_repeated_for_removed_index():
+    with capture_logs() as logs:
+        ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
+    assert sorted(ids) == ["alpha-person", "beta-person"]
+    events = [log["event"] for log in logs]
+    assert "Search ran against indexes not in the indexed catalog" not in events
 
 
 @pytest.mark.parametrize(

@@ -36,9 +36,7 @@ class ScopeSnapshot(BaseModel):
     index: str
     # The name of the scope dataset the index was built from.
     scope: str
-    # When the snapshot was written. For an index built before snapshots were
-    # written, the snapshot is written later, from a live catalog with the
-    # same scope version.
+    # When the snapshot was written, just before its index joined the alias.
     created_at: datetime
     # The scope dataset and every dataset it contains, as serialised in a
     # FollowTheMoney catalog. Explicitly not other datasets in the available

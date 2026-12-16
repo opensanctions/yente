@@ -79,6 +79,18 @@ datasets:
       - sanctions
 ```
 
+### Querying datasets
+
+`/v2/match` can query the datasets as they were when their index was built:
+
+* the scopes the manifest loads, like `sanctions` above, and the datasets they contain,
+* the datasets defined in the manifest's `datasets` section, like `offshoreleaks` and `blocklist` above,
+* collections defined in the manifest's `datasets` section, like `full` above.
+
+Other datasets in a catalog the manifest lists can't be queried. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded. A dataset is also unknown until an index containing it has been built, for example right after yente is first started, or when a dataset was added to a loaded scope since its index was last built.
+
+`/v2/match` uses the dataset query in `YENTE_DEFAULT_DATASET` when a request doesn't give one. It defaults to `default`, so with a manifest like the one above, set it to a dataset that can be queried, like `full`. Otherwise, requests that don't give a dataset query fail.
+
 ### Dataset versions
 
 yente re-indexes a dataset when its version is newer than the version in the index. The version is also part of the index name. When a dataset gives no `version`, yente generates one when it loads the manifest, as a timestamp like `20220419103000`, from the first of these that is available:

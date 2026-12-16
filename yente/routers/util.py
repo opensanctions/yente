@@ -13,7 +13,7 @@ from nomenklatura.matching import (
 from nomenklatura.matching.logic_v2.model import LogicV2
 
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.dataset import Dataset
 from yente.provider import SearchProvider, get_provider
 
@@ -68,7 +68,7 @@ def get_algorithm_by_name(name: str) -> type[ScoringAlgorithm]:
 
 
 async def get_dataset(name: str) -> Dataset:
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     dataset = catalog.get(name)
     if dataset is None:
         raise HTTPException(404, detail="No such dataset.")

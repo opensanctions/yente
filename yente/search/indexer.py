@@ -8,7 +8,7 @@ from followthemoney.exc import FollowTheMoneyException
 from followthemoney.names import entity_names
 
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.dataset import Dataset
 from yente.data.entity import Entity
 from yente.data.manifest import Catalog
@@ -46,7 +46,6 @@ from yente.search.mapping import (
 from yente.search.scope_snapshot import (
     ScopeSnapshot,
     delete_orphaned_snapshots,
-    get_snapshot,
     write_snapshot,
 )
 from yente.search.versions import (
@@ -179,22 +178,6 @@ async def get_index_version(provider: SearchProvider, dataset: Dataset) -> str |
     return min(versions)
 
 
-async def backfill_snapshot(provider: SearchProvider, dataset: Dataset) -> None:
-    """Write the snapshot of a dataset's index if it was built before snapshots
-    were written. Only an index with the live catalog's version of the dataset
-    is backfilled, because a new dataset version comes with any change to the
-    datasets it contains."""
-    if dataset.model.version is None:
-        return
-    index = build_index_name(dataset.name, dataset.model.version)
-    if not await provider.exists_index_alias(settings.ENTITY_INDEX, index):
-        return
-    if await get_snapshot(provider, index) is not None:
-        return
-    log.info("Writing scope snapshot of existing index", index=index)
-    await write_snapshot(provider, ScopeSnapshot.from_dataset(index, dataset))
-
-
 async def index_entities(
     provider: SearchProvider, dataset: Dataset, force: bool, lock_session: LockSession
 ) -> None:
@@ -205,7 +188,6 @@ async def index_entities(
     if not updater.needs_update():
         if updater.dataset.model.load:
             log.info("No update needed", dataset=dataset.name, version=base_version)
-            await backfill_snapshot(provider, dataset)
         return
     log.info(
         "Indexing entities",
@@ -220,7 +202,6 @@ async def index_entities(
     next_index = build_index_name(dataset.name, updater.target_version)
     if not force and await provider.exists_index_alias(alias, next_index):
         log.info("Index is up to date.", index=next_index)
-        await backfill_snapshot(provider, dataset)
         return
 
     is_partial_reindex = updater.is_incremental and not force
@@ -402,7 +383,7 @@ async def update_index(force: bool = False) -> None:
     """Reindex all datasets if there is a new version of their data contenst available,
     or create an initial version of the index from scratch."""
     async with with_provider() as provider:
-        catalog = await get_catalog()
+        catalog = await get_available_catalog()
         log.info("Index update check")
         lock_session = await acquire_lock(provider)
         if not lock_session:

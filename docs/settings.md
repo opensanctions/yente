@@ -32,6 +32,7 @@ Yente features various configuration options related to data refresh and re-inde
 | `YENTE_UPDATE_TOKEN`   | `unsafe-default`   | Should be set to a secret string. The token is used with a `POST` request to the `/updatez` endpoint to force an immediate re-indexing of the data. |
 | `YENTE_HTTP_PROXY`| - | Set a proxy for Yentes outgoing HTTP requests. |
 | `YENTE_MAX_BATCH` | `100` | How many entities to accept in a `/match` batch at most. |
+| `YENTE_DEFAULT_DATASET` | `default` | The [dataset query](datasets.md#querying-datasets) `/v2/match` uses when a request gives none. It may only name datasets the manifest makes queryable: see [querying datasets](datasets.md#querying-datasets). |
 | `YENTE_MATCH_PAGE` | `5` | How many results to return per `/match` query by default. |
 | `YENTE_MAX_MATCHES` | `500` | How many results to return per `/match` query at most. |
 | `YENTE_MATCH_CANDIDATES` | `10` | How many candidates to retrieve from the search as a multiplier of the `/match` limit. Note that increasing this parameter will also increase query cost, as each of these candidates scored after retrieval from the index.|

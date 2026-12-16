@@ -6,7 +6,6 @@ from fastapi.openapi.models import Example
 from followthemoney import model
 from followthemoney.dataset import (
     DatasetQuery,
-    evaluate_query,
     parse_query,
     validate_query,
 )
@@ -19,10 +18,7 @@ from nomenklatura.matching.types import (
 from pydantic_core import ErrorDetails
 
 from yente import settings
-from yente.data import get_catalog
 from yente.data.common import EntityExample, ErrorResponse, ScoredEntity, TotalSpec
-from yente.data.dataset import Dataset
-from yente.data.manifest import Catalog
 from yente.data.match_v2 import (
     EntityMatches,
     EntityMatchQuery,
@@ -31,16 +27,30 @@ from yente.data.match_v2 import (
     ValidationErrorResponse,
 )
 from yente.logs import get_logger
+from yente.provider import SearchProvider
+from yente.provider.exc import SearchProviderUnavailableError
 from yente.routers.match import (
     build_match_query,
     candidate_count,
-    score_candidates,
+    search_candidates,
 )
 from yente.routers.util import ProviderDep, find_algorithm
+from yente.scoring import score_results
+from yente.search.indexed_catalog import (
+    SEARCHED_INDICES_AGGREGATION,
+    IndexedCatalog,
+    get_indexed_catalog,
+    searched_indices,
+)
 from yente.search.queries import FilterSpec
+from yente.search.search import result_entities
 
 log = get_logger(__name__)
 router = APIRouter(prefix="/v2")
+
+# How many times a search is repeated when an index joins the alias while a
+# request is served, before the request fails.
+MAX_SEARCH_REPEATS = 2
 
 QUERY_PERSON = {
     "schema": "Person",
@@ -185,15 +195,15 @@ def parse_dataset_query(datasets: DatasetQuery) -> DatasetQuery:
     return query
 
 
-def resolve_datasets(catalog: Catalog, query: DatasetQuery) -> set[Dataset]:
-    """The leaf datasets selected by a parsed dataset query. A dataset that
-    isn't in the catalog is an error.
-
-    settings.DEFAULT_DATASET isn't validated against the catalog, so this also
-    fails when it names a dataset that isn't in the catalog.
+def resolve_datasets(
+    catalog: IndexedCatalog, query: DatasetQuery
+) -> dict[str, set[str]]:
+    """The names of the leaf datasets selected by a parsed dataset query, by
+    index. A dataset that can't be queried is an error, including in
+    settings.DEFAULT_DATASET.
     """
     try:
-        return evaluate_query(catalog, query)
+        return catalog.resolve(query)
     except InvalidDatasetQuery as exc:
         # The query is well-formed, so evaluating it only fails on an unknown
         # dataset.
@@ -204,6 +214,18 @@ def resolve_datasets(catalog: Catalog, query: DatasetQuery) -> set[Dataset]:
             input=query,
         )
         raise RequestValidationError([error])
+
+
+async def resolve_indexed_datasets(
+    provider: SearchProvider,
+    query: DatasetQuery,
+    outdated: IndexedCatalog | None = None,
+) -> tuple[IndexedCatalog, set[str]]:
+    """The indexed catalog and the names of the leaf datasets a query selects
+    in it."""
+    indexed = await get_indexed_catalog(provider, outdated)
+    selected = resolve_datasets(indexed, query)
+    return indexed, set().union(*selected.values())
 
 
 def get_matcher_algorithm(name: str) -> type[ScoringAlgorithm]:
@@ -259,6 +281,11 @@ def check_matcher_options(
         400: {"model": ErrorResponse, "description": "Invalid query"},
         422: {"model": ValidationErrorResponse, "description": "Invalid request"},
         500: {"model": ErrorResponse, "description": "Server error"},
+        503: {
+            "model": ErrorResponse,
+            "description": "Temporarily unavailable, e.g. while the indexes "
+            "change. The request can be retried.",
+        },
     },
 )
 async def match(
@@ -362,39 +389,71 @@ async def match(
     query_entity, warnings = check_query_entity(
         match.query, drop_invalid=match.invalid_values == "drop"
     )
-    catalog = await get_catalog()
     datasets_query: DatasetQuery = settings.DEFAULT_DATASET
     if filters.datasets is not None:
         datasets_query = parse_dataset_query(filters.datasets)
-    datasets = resolve_datasets(catalog, datasets_query)
     weights, config = match.matcher.weights, match.matcher.config
     algorithm = get_matcher_algorithm(match.matcher.name)
     check_matcher_options(algorithm, match.matcher)
     topic_filters: list[FilterSpec] = [("topics", t) for t in filters.topics]
-
-    entity, query = build_match_query(
-        example=EntityExample(
-            id=None,
-            schema=query_entity.schema_,
-            properties=dict[str, str | list[Any]](query_entity.properties),
-        ),
-        dataset_names={ds.name for ds in datasets},
-        filters=topic_filters,
-        exclude_schema=filters.exclude_schemata,
-        changed_since=filters.changed_since,
-        exclude_entity_ids=filters.exclude_entities,
+    example = EntityExample(
+        id=None,
+        schema=query_entity.schema_,
+        properties=dict[str, str | list[Any]](query_entity.properties),
     )
-    total, scored = await score_candidates(
-        provider,
-        entity,
-        query,
+
+    # The datasets are selected per index as the indexed catalog describes the
+    # indexes, but the search runs against whatever indexes are behind the
+    # alias then. If it ran against an index the catalog doesn't describe,
+    # e.g. one that replaced an index while the request was served, the
+    # selection can be wrong, so the search is repeated with the catalog
+    # rebuilt.
+    indexed, dataset_names = await resolve_indexed_datasets(provider, datasets_query)
+    for repeat in range(MAX_SEARCH_REPEATS + 1):
+        entity, query = build_match_query(
+            example=example,
+            dataset_names=dataset_names,
+            filters=topic_filters,
+            exclude_schema=filters.exclude_schemata,
+            changed_since=filters.changed_since,
+            exclude_entity_ids=filters.exclude_entities,
+        )
+        search_result = await search_candidates(
+            provider,
+            query,
+            candidate_count(match.limit),
+            metric_attributes={"endpoint": "match_v2"},
+            aggregations=SEARCHED_INDICES_AGGREGATION,
+        )
+        searched = searched_indices(search_result)
+        # Ignoring indexes the search didn't list because empty indexes are not listed.
+        # This means we detect and refresh an invalid catalog immediately if a new
+        # index shows up, but we only detect the removal of an empty index
+        # the next time the available catalog is refreshed.
+        # This is a trade-off between polling the alias on every request, adding
+        # match latency, and detecting the normal cases as part of a candidate search.
+        if indexed.describes(searched):
+            break
+        log.info(
+            "Search ran against indexes not in the indexed catalog",
+            indices=sorted(searched - set(indexed.indices)),
+            repeat=repeat,
+        )
+        indexed, dataset_names = await resolve_indexed_datasets(
+            provider, datasets_query, outdated=indexed
+        )
+    else:
+        raise SearchProviderUnavailableError(
+            "The indexes changed while the request was served."
+        )
+    total, scored = await score_results(
         algorithm,
-        ScoringConfig(weights=weights, config=config),
-        candidates=candidate_count(match.limit),
-        limit=match.limit,
+        entity,
+        result_entities(search_result),
         threshold=match.threshold,
         cutoff=0.0,  # fetch everything within `limit`
-        metric_attributes={"endpoint": "match_v2"},
+        limit=match.limit,
+        config=ScoringConfig(weights=weights, config=config),
     )
     # Return up to `limit` matching results. That's where score >= threshold,
     # compared to v1's score > cutoff.

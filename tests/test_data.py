@@ -6,7 +6,7 @@ from followthemoney.names import entity_names
 from rigour.names import NamePartTag
 
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.dataset import Dataset
 from yente.data.loader import load_json_lines
 from yente.data.manifest import Catalog, Manifest
@@ -53,7 +53,7 @@ def test_dataset_skips_checksum_when_verify_disabled(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("zala_test_dataset")
 async def test_manifest():
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     assert len(catalog.datasets), catalog.datasets
 
 
@@ -118,7 +118,7 @@ async def test_manifest_with_auth_token_env_expansion(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("parteispenden_test_dataset")
 async def test_local_dataset():
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     ds = catalog.require("parteispenden")
     assert ds.model.load
     assert ds.model.entities_url is not None

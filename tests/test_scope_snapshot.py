@@ -14,7 +14,6 @@ from yente.search.indexer import update_index
 from yente.search.scope_snapshot import (
     ScopeSnapshot,
     get_snapshot,
-    get_snapshot_index_name,
     write_snapshot,
 )
 
@@ -75,39 +74,10 @@ async def test_indexing_writes_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_backfill_snapshot_of_existing_index(
-    zala_scope_index: str, search_provider: SearchProvider
-):
-    written = await get_snapshot(search_provider, zala_scope_index)
-    assert written is not None
-    await search_provider.bulk_index(
-        [
-            {
-                "_op_type": "delete",
-                "_index": get_snapshot_index_name(),
-                "_id": zala_scope_index,
-            }
-        ]
-    )
-    assert await get_snapshot(search_provider, zala_scope_index) is None
-
-    # The index is current, so it isn't rebuilt, but gets its snapshot.
-    async with patch_yente_catalog(scope_manifest()):
-        await update_index()
-    assert await search_provider.get_alias_indices(settings.ENTITY_INDEX) == [
-        zala_scope_index
-    ]
-    backfilled = await get_snapshot(search_provider, zala_scope_index)
-    assert backfilled is not None
-    assert backfilled.catalog == written.catalog
-    assert backfilled.created_at > written.created_at
-
-
-@pytest.mark.asyncio
 async def test_orphaned_snapshots_deleted(
     zala_scope_index: str, search_provider: SearchProvider
 ):
-    orphan = f"{settings.ENTITY_INDEX}-gone-021a041103-1"
+    orphan = f"{settings.ENTITY_INDEX}-gone-022a041103-1"
     snapshot = await get_snapshot(search_provider, zala_scope_index)
     assert snapshot is not None
     await write_snapshot(

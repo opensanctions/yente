@@ -86,9 +86,13 @@ class Manifest(BaseModel):
 class Catalog(DataCatalog[Dataset]):
     """A collection of datasets, loaded from a manifest."""
 
+    # The manifest the catalog was loaded from, if any.
+    manifest: Manifest | None = None
+
     @classmethod
     async def load(cls, manifest: Manifest) -> "Catalog":
         catalog = cls(Dataset, {})
+        catalog.manifest = manifest
 
         # Populate the internal catalog from all datasets/catalogs specified in the manifest.
         for dataset_spec in await manifest.fetch_datasets():

@@ -1,4 +1,5 @@
 from collections.abc import Collection, Mapping, Sequence
+from typing import Any
 
 from fastapi import HTTPException
 from nomenklatura.matching.types import ScoringAlgorithm, ScoringConfig
@@ -84,6 +85,28 @@ def build_match_query(
     return entity, query
 
 
+async def search_candidates(
+    provider: SearchProvider,
+    query: Clause,
+    candidates: int,
+    metric_attributes: Mapping[str, AttributeValue],
+    aggregations: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Retrieve candidates for the query."""
+    # The response total is the number of scored results, so the candidate
+    # query never reads hits.total; skipping the count lets the backend
+    # prune non-competitive documents early.
+    return await search_entities(
+        provider,
+        query,
+        limit=candidates,
+        sort=DEFAULT_SORTS,
+        aggregations=aggregations,
+        track_total_hits=False,
+        metric_attributes=metric_attributes,
+    )
+
+
 async def score_candidates(
     provider: SearchProvider,
     entity: Entity,
@@ -97,16 +120,8 @@ async def score_candidates(
     metric_attributes: Mapping[str, AttributeValue],
 ) -> tuple[int, list[ScoredEntityResponse]]:
     """Retrieve candidates for the query and score them against the entity."""
-    # The response total is the number of scored results, so the candidate
-    # query never reads hits.total; skipping the count lets the backend
-    # prune non-competitive documents early.
-    search_result = await search_entities(
-        provider,
-        query,
-        limit=candidates,
-        sort=DEFAULT_SORTS,
-        track_total_hits=False,
-        metric_attributes=metric_attributes,
+    search_result = await search_candidates(
+        provider, query, candidates, metric_attributes=metric_attributes
     )
     ents = result_entities(search_result)
     return await score_results(
