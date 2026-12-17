@@ -548,7 +548,8 @@ def test_dataset_query_uses_indexed_catalog(monkeypatch, filters, expected):
 
 
 @pytest.mark.usefixtures("match_v2_dataset")
-def test_dataset_query_of_dataset_not_indexed(monkeypatch):
+def test_dataset_query_of_dataset_not_loaded(monkeypatch):
+    """gamma has no entities to index, so the manifest doesn't load it."""
     monkeypatch.setattr(yente.data, "_available_catalog", refreshed_catalog())
     resp = post({"query": QUERY_PERSON, "filters": {"datasets": ["gamma"]}})
     assert resp.status_code == 422
@@ -578,11 +579,13 @@ async def match_v2_without_snapshots(match_v2_dataset, search_provider: SearchPr
 def test_dataset_query_without_snapshots():
     with capture_logs() as logs:
         resp = post({"query": QUERY_PERSON, "filters": {"datasets": ["alpha"]}})
-    assert resp.status_code == 422
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Datasets are not indexed yet: alpha"
     events = [log["event"] for log in logs]
-    assert events.count("Index has no scope snapshot") == 2
-    # The manifest collection can be queried, but selects nothing.
-    assert result_ids({"query": QUERY_PERSON}) == []
+    assert "Index has no scope snapshot" in events
+    resp = post({"query": QUERY_PERSON})
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Datasets are not indexed yet: alpha, beta"
 
 
 @pytest_asyncio.fixture
@@ -601,11 +604,29 @@ async def outdated_indexed_catalog(
 
 
 @pytest.mark.usefixtures("outdated_indexed_catalog")
-def test_search_repeated_when_index_joined_alias():
+def test_dataset_not_indexed_in_recent_catalog():
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "beta"}})
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Datasets are not indexed yet: beta"
+
+
+def test_dataset_not_indexed_in_older_catalog_rebuilds_it(
+    outdated_indexed_catalog: IndexedCatalog,
+):
+    age = yente.routers.match.v2.NOT_INDEXED_REBUILD_SECONDS + 1
+    outdated_indexed_catalog.built_at -= age
     with capture_logs() as logs:
         ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
-    # With the outdated catalog, default selects only alpha's datasets.
     assert sorted(ids) == ["alpha-person", "beta-person"]
+    events = [log["event"] for log in logs]
+    assert "Search ran against indexes not in the indexed catalog" not in events
+
+
+@pytest.mark.usefixtures("outdated_indexed_catalog")
+def test_search_repeated_when_index_joined_alias():
+    with capture_logs() as logs:
+        ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
+    assert ids == ["alpha-person"]
     events = [log["event"] for log in logs]
     assert events.count("Search ran against indexes not in the indexed catalog") == 1
 
@@ -617,7 +638,7 @@ def test_request_fails_while_indexes_keep_changing(
         return outdated_indexed_catalog
 
     monkeypatch.setattr(yente.routers.match.v2, "get_indexed_catalog", get_outdated)
-    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
     assert resp.status_code == 503
     assert resp.json()["detail"] == "The indexes changed while the request was served."
 

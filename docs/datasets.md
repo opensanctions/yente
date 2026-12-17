@@ -89,7 +89,9 @@ datasets:
 * the datasets defined in the manifest's `datasets` section, like `offshoreleaks` and `blocklist` above,
 * collections defined in the manifest's `datasets` section, like `full` above.
 
-Other datasets in a catalog the manifest lists can't be queried. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded. A dataset is also unknown until an index containing it has been built, for example right after yente is first started, or when a dataset was added to a loaded scope since its index was last built.
+Other datasets in a catalog the manifest lists can't be queried, and a query for them gets a 422 response. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded.
+
+A query that needs a dataset the manifest loads but that hasn't been indexed yet gets a 503 response, and can be retried. That's the case for every dataset of a scope that has no index yet, for example right after yente is first started or a scope was added to the manifest, however the query selects it. A dataset added to a loaded scope since the scope's index was built only gets a 503 when the query names it: until the scope is indexed again, collections and tags select its datasets as they were indexed.
 
 `/v2/match` uses the dataset query in `YENTE_DEFAULT_DATASET` when a request doesn't give one. It defaults to `default`, so with a manifest like the one above, set it to a dataset that can be queried, like `full`. Otherwise, requests that don't give a dataset query fail.
 

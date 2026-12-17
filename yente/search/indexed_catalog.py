@@ -5,14 +5,23 @@ The datasets that can be queried are those in the scope snapshots of the
 indexes behind the alias, and the collections that the manifest's `datasets`
 section defines without loading them, like `full`. A dataset that's only in the
 available catalog, like a remote catalog's `default` when only `sanctions` is
-loaded, or a dataset added to a loaded scope since its index was built, can't
-be queried until an index contains it. Neither can the datasets of an index
-without a snapshot.
+loaded, can't be queried.
 
-A dataset query is evaluated against one catalog of all queryable datasets.
-A manifest collection's children resolve to the indexed datasets of the same
-names. The leaf datasets the query selects are then attributed to the indexes
-that contain them.
+A dataset the manifest loads but no index contains yet will be queryable once
+it's indexed, so a query that needs it fails as not indexed yet, rather than
+search without it:
+- the datasets of a loaded scope with no index yet, like a newly loaded scope
+  or one whose index has no snapshot, however a query selects them.
+- a dataset added to a loaded scope since its index was built, when a query
+  names it. Until the scope is indexed again, it's served as it was indexed,
+  so collections, tags and `not` don't select the new dataset.
+
+A dataset query is evaluated against one catalog of the queryable datasets, in
+which a dataset's definition comes from the snapshot of the index containing
+it, and for a scope with no index yet from the available catalog. A manifest
+collection's children resolve to the datasets of the same names. The leaf
+datasets the query selects are then attributed to the indexes that contain
+them.
 
 The available catalog rejects manifests that would index a dataset in more
 than one scope, so a dataset name is in at most one snapshot. A name in more
@@ -21,13 +30,16 @@ query that selects them fails rather than search either.
 """
 
 import asyncio
+import time
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any
 
 from followthemoney.dataset import (
     DataCatalog,
     DatasetQuery,
     evaluate_query,
+    validate_query,
 )
 from followthemoney.dataset import Dataset as FTMDataset
 
@@ -54,6 +66,23 @@ def manifest_collections(available: Catalog) -> list[dict[str, Any]]:
         if dataset is not None and dataset.is_collection and not dataset.model.load:
             collections.append(snapshot_dataset(dataset))
     return collections
+
+
+def named_datasets(query: DatasetQuery) -> set[str]:
+    """The dataset names a valid query gives, other than tags."""
+    if isinstance(query, str):
+        return set() if query.startswith("#") else {query}
+    if isinstance(query, Mapping):
+        return named_datasets(next(iter(query.values())))
+    return set().union(*(named_datasets(item) for item in query))
+
+
+class DatasetsNotIndexedError(Exception):
+    """A query selects datasets the manifest loads, but no index contains yet."""
+
+    def __init__(self, names: set[str]) -> None:
+        self.names = names
+        super().__init__("Datasets are not indexed yet: " + ", ".join(sorted(names)))
 
 
 class AmbiguousDatasetsError(Exception):
@@ -91,6 +120,7 @@ class IndexedCatalog:
     ) -> None:
         self.indices = indices
         self.available = available
+        self.built_at = time.monotonic()
         # Where a name is in more than one snapshot, the first is used to
         # evaluate queries, but a query selecting its leaves fails.
         datasets: dict[str, dict[str, Any]] = {}
@@ -98,6 +128,23 @@ class IndexedCatalog:
             datasets.setdefault(ds["name"], ds)
         for ds in manifest_collections(available):
             datasets.setdefault(ds["name"], ds)
+        indexed_scopes = {s.scope for s in snapshots}
+        loaded = loaded_scopes(available)
+        unindexed = {
+            ds
+            for scope in loaded
+            if scope.name not in indexed_scopes
+            for ds in scope.datasets
+        }
+        for dataset in unindexed:
+            datasets.setdefault(dataset.name, snapshot_dataset(dataset))
+        # Datasets added to indexed scopes since their index was built.
+        self.added_since = {
+            ds.name
+            for scope in loaded
+            if scope.name in indexed_scopes
+            for ds in scope.datasets
+        } - set(datasets)
         self.catalog = DataCatalog(FTMDataset, {"datasets": list(datasets.values())})
         # The leaf datasets of each index.
         self.leaves = {
@@ -106,6 +153,11 @@ class IndexedCatalog:
             )
             for s in snapshots
         }
+        indexed_leaves = frozenset().union(*self.leaves.values())
+        # The leaf datasets of loaded scopes with no index yet.
+        self.not_indexed = {
+            ds.name for ds in unindexed if not ds.is_collection
+        } - indexed_leaves
         # The scope and index each dataset is indexed in. Of an index without
         # a snapshot, only its scope is known, from the index name.
         self.indexed_in: dict[str, tuple[str, str]] = {}
@@ -129,6 +181,11 @@ class IndexedCatalog:
                 indices=[s.index for s in snapshots],
             )
 
+    @property
+    def awaits_indexing(self) -> bool:
+        """Whether the manifest loads datasets no index contains yet."""
+        return bool(self.not_indexed or self.added_since)
+
     def describes(self, searched: set[str]) -> bool:
         """Whether the catalog describes all the indexes a search ran against,
         so that the datasets it selected for them were right. An index that
@@ -141,9 +198,16 @@ class IndexedCatalog:
         """The names of the leaf datasets a query selects, by index. Indexes in
         which it selects none are left out.
 
-        Raises InvalidDatasetQuery for a dataset that can't be queried, and
+        Raises InvalidDatasetQuery for a dataset that can't be queried,
+        DatasetsNotIndexedError for datasets not indexed yet, and
         AmbiguousDatasetsError for datasets in more than one index."""
+        validate_query(query)
+        added = named_datasets(query) & self.added_since
+        if added:
+            raise DatasetsNotIndexedError(added)
         selected = {ds.name for ds in evaluate_query(self.catalog, query)}
+        if selected & self.not_indexed:
+            raise DatasetsNotIndexedError(selected & self.not_indexed)
         if selected & self.ambiguous:
             raise AmbiguousDatasetsError(selected & self.ambiguous)
         by_index: dict[str, set[str]] = {}
