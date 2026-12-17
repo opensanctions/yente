@@ -6,6 +6,7 @@ from structlog.stdlib import BoundLogger
 
 from yente import settings
 from yente.data.manifest import Catalog, Manifest
+from yente.exc import YenteConfigError
 
 log: BoundLogger = structlog.get_logger(__name__)
 lock = asyncio.Lock()
@@ -32,5 +33,11 @@ async def refresh_catalog() -> None:
         _available_catalog = await Catalog.load(manifest)
     except httpx.HTTPError as exc:
         log.exception(f"Metadata fetch error ({exc.request.url})")
+    except YenteConfigError:
+        # Without a catalog from an earlier refresh, yente can't serve
+        # anything, so an invalid manifest stops it from starting.
+        if _available_catalog is None:
+            raise
+        log.exception("Invalid manifest, keeping the previous catalog")
     except (Exception, KeyboardInterrupt):
         log.exception("Metadata fetch error")

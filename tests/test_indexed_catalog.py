@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from followthemoney.exc import InvalidDatasetQuery
 
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
-from yente.search.indexed_catalog import IndexedCatalog
+from yente.search.indexed_catalog import AmbiguousDatasetsError, IndexedCatalog
 from yente.search.scope_snapshot import ScopeSnapshot
 
 
@@ -150,3 +151,58 @@ def test_describes(catalogs: Catalogs):
     indexed = catalogs.build()
     assert indexed.describes({"idx-sanctions", "idx-blocklist"})
     assert not indexed.describes({"idx-sanctions", "idx-sanctions-new"})
+
+
+def snapshot(index: str, scope: str, datasets: list[dict]) -> ScopeSnapshot:
+    return ScopeSnapshot(
+        index=index,
+        scope=scope,
+        created_at=datetime.now(UTC),
+        catalog={"datasets": datasets},
+    )
+
+
+def overlapping(catalogs: Catalogs) -> IndexedCatalog:
+    """The indexes of overlapping scopes, as if both default and sanctions
+    were loaded, with sanctions indexed since gb_hmt was replaced by eu_fsf."""
+    default = snapshot(
+        "idx-default",
+        "default",
+        [
+            {"name": "default", "children": ["sanctions", "interpol"]},
+            {"name": "sanctions", "children": ["us_ofac", "gb_hmt"]},
+            {"name": "us_ofac"},
+            {"name": "gb_hmt"},
+            {"name": "interpol"},
+        ],
+    )
+    sanctions = snapshot(
+        "idx-sanctions",
+        "sanctions",
+        [
+            {"name": "sanctions", "children": ["us_ofac", "eu_fsf"]},
+            {"name": "us_ofac"},
+            {"name": "eu_fsf"},
+        ],
+    )
+    indices = ("idx-default", "idx-sanctions")
+    return IndexedCatalog(indices, catalogs.available, [default, sanctions])
+
+
+@pytest.mark.parametrize(
+    "query,ambiguous",
+    [
+        pytest.param("us_ofac", {"us_ofac"}, id="leaf-in-both"),
+        pytest.param("gb_hmt", {"gb_hmt"}, id="under-collection-in-both"),
+        pytest.param("eu_fsf", {"eu_fsf"}, id="under-other-definition"),
+        pytest.param("default", {"us_ofac", "gb_hmt"}, id="collection-over-ambiguous"),
+    ],
+)
+def test_datasets_in_more_than_one_index(catalogs: Catalogs, query, ambiguous):
+    with pytest.raises(AmbiguousDatasetsError) as exc:
+        overlapping(catalogs).resolve(query)
+    assert exc.value.names == ambiguous
+
+
+def test_datasets_in_one_index_beside_ambiguous_ones(catalogs: Catalogs):
+    assert overlapping(catalogs).resolve("interpol") == {"idx-default": {"interpol"}}

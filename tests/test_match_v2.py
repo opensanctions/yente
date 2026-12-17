@@ -779,3 +779,29 @@ def test_logged_fields():
         "invalid_values": "reject",
         "warnings": 0,
     }
+
+
+@pytest_asyncio.fixture
+async def ambiguous_indexed_catalog(
+    match_v2_dataset, monkeypatch, search_provider: SearchProvider
+):
+    """An indexed catalog in which alpha is in the snapshots of two indexes."""
+    indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
+    [alpha_index] = [index for index in indices if "-alpha-" in index]
+    snapshot = await get_snapshot(search_provider, alpha_index)
+    assert snapshot is not None
+    copy = snapshot.model_copy(update={"index": f"{alpha_index}-copy"})
+    available = await yente.data.get_available_catalog()
+    ambiguous = IndexedCatalog((alpha_index, copy.index), available, [snapshot, copy])
+
+    async def get_ambiguous(*args: Any) -> IndexedCatalog:
+        return ambiguous
+
+    monkeypatch.setattr(yente.routers.match.v2, "get_indexed_catalog", get_ambiguous)
+
+
+@pytest.mark.usefixtures("ambiguous_indexed_catalog")
+def test_dataset_in_more_than_one_index():
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Datasets are in more than one index: alpha"

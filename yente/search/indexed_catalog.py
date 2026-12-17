@@ -9,16 +9,19 @@ loaded, or a dataset added to a loaded scope since its index was built, can't
 be queried until an index contains it. Neither can the datasets of an index
 without a snapshot.
 
-A dataset query is evaluated separately for each index, against a catalog in
-which the index's own datasets are as in its snapshot, and every other
-queryable dataset is as defined elsewhere, so that every index's catalog knows
-the same dataset names. A manifest collection's children resolve to the
-index's own datasets. Of the leaf datasets selected in that catalog, only
-those the index contains are selected for the index.
+A dataset query is evaluated against one catalog of all queryable datasets.
+A manifest collection's children resolve to the indexed datasets of the same
+names. The leaf datasets the query selects are then attributed to the indexes
+that contain them.
+
+The available catalog rejects manifests that would index a dataset in more
+than one scope, so a dataset name is in at most one snapshot. A name in more
+than one snapshot leaves the index serving its leaf datasets ambiguous, so a
+query that selects them fails rather than search either.
 """
 
 import asyncio
-from collections.abc import Iterable
+from collections import Counter
 from typing import Any
 
 from followthemoney.dataset import (
@@ -51,26 +54,27 @@ def manifest_collections(available: Catalog) -> list[dict[str, Any]]:
     return collections
 
 
-class IndexedScope:
-    """An index and the catalog its dataset queries are evaluated against."""
+class AmbiguousDatasetsError(Exception):
+    """A query selects datasets in more than one index's snapshot."""
 
-    def __init__(
-        self, snapshot: ScopeSnapshot, others: Iterable[dict[str, Any]]
-    ) -> None:
-        self.index = snapshot.index
-        self.snapshot = snapshot
-        datasets = {ds["name"]: ds for ds in snapshot.catalog["datasets"]}
-        self.leaves = frozenset(
-            name for name, ds in datasets.items() if not ds.get("children")
+    def __init__(self, names: set[str]) -> None:
+        self.names = names
+        super().__init__(
+            "Datasets are in more than one index: " + ", ".join(sorted(names))
         )
-        for ds in others:
-            datasets.setdefault(ds["name"], ds)
-        self.catalog = DataCatalog(FTMDataset, {"datasets": list(datasets.values())})
 
-    def resolve(self, query: DatasetQuery) -> set[str]:
-        """The names of the index's leaf datasets that a query selects."""
-        selected = evaluate_query(self.catalog, query)
-        return {ds.name for ds in selected} & self.leaves
+
+def ambiguous_leaves(snapshots: list[ScopeSnapshot]) -> set[str]:
+    """The leaf datasets in more than one snapshot, or under a collection that
+    is, in any of the snapshots it's in."""
+    catalogs = [DataCatalog(FTMDataset, s.catalog) for s in snapshots]
+    counts = Counter(ds.name for c in catalogs for ds in c.datasets)
+    ambiguous: set[str] = set()
+    for catalog in catalogs:
+        for ds in catalog.datasets:
+            if counts[ds.name] > 1:
+                ambiguous.update(ds.leaf_names)
+    return ambiguous
 
 
 class IndexedCatalog:
@@ -85,13 +89,28 @@ class IndexedCatalog:
     ) -> None:
         self.indices = indices
         self.available = available
-        collections = manifest_collections(available)
-        indexed = [ds for s in snapshots for ds in s.catalog["datasets"]]
-        self.scopes = [IndexedScope(s, collections + indexed) for s in snapshots]
-        # Without any index, queries are still checked for unknown datasets.
-        self.known: DataCatalog[FTMDataset] | None = None
-        if not self.scopes:
-            self.known = DataCatalog(FTMDataset, {"datasets": collections})
+        # Where a name is in more than one snapshot, the first is used to
+        # evaluate queries, but a query selecting its leaves fails.
+        datasets: dict[str, dict[str, Any]] = {}
+        for ds in (ds for s in snapshots for ds in s.catalog["datasets"]):
+            datasets.setdefault(ds["name"], ds)
+        for ds in manifest_collections(available):
+            datasets.setdefault(ds["name"], ds)
+        self.catalog = DataCatalog(FTMDataset, {"datasets": list(datasets.values())})
+        # The leaf datasets of each index.
+        self.leaves = {
+            s.index: frozenset(
+                ds["name"] for ds in s.catalog["datasets"] if not ds.get("children")
+            )
+            for s in snapshots
+        }
+        self.ambiguous = ambiguous_leaves(snapshots)
+        if self.ambiguous:
+            log.error(
+                "Datasets are in more than one index",
+                datasets=sorted(self.ambiguous),
+                indices=[s.index for s in snapshots],
+            )
 
     def describes(self, searched: set[str]) -> bool:
         """Whether the catalog describes all the indexes a search ran against,
@@ -105,15 +124,17 @@ class IndexedCatalog:
         """The names of the leaf datasets a query selects, by index. Indexes in
         which it selects none are left out.
 
-        Raises InvalidDatasetQuery for a dataset that can't be queried."""
-        if self.known is not None:
-            evaluate_query(self.known, query)
-        selected: dict[str, set[str]] = {}
-        for scope in self.scopes:
-            names = scope.resolve(query)
+        Raises InvalidDatasetQuery for a dataset that can't be queried, and
+        AmbiguousDatasetsError for datasets in more than one index."""
+        selected = {ds.name for ds in evaluate_query(self.catalog, query)}
+        if selected & self.ambiguous:
+            raise AmbiguousDatasetsError(selected & self.ambiguous)
+        by_index: dict[str, set[str]] = {}
+        for index, leaves in self.leaves.items():
+            names = selected & leaves
             if names:
-                selected[scope.index] = names
-        return selected
+                by_index[index] = names
+        return by_index
 
 
 async def build_indexed_catalog(

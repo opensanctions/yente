@@ -1,6 +1,6 @@
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.models import Example
 from followthemoney import model
@@ -38,6 +38,7 @@ from yente.routers.util import ProviderDep, find_algorithm
 from yente.scoring import score_results
 from yente.search.indexed_catalog import (
     SEARCHED_INDICES_AGGREGATION,
+    AmbiguousDatasetsError,
     IndexedCatalog,
     get_indexed_catalog,
     searched_indices,
@@ -214,6 +215,8 @@ def resolve_datasets(
             input=query,
         )
         raise RequestValidationError([error])
+    except AmbiguousDatasetsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 async def resolve_indexed_datasets(
@@ -426,12 +429,14 @@ async def match(
             aggregations=SEARCHED_INDICES_AGGREGATION,
         )
         searched = searched_indices(search_result)
-        # Ignoring indexes the search didn't list because empty indexes are not listed.
+        # indexed.describes doesn't consider indexes the search didn't list a trigger
+        # to invalidate the indexed catalog. The search doesn't list empty indexes.
         # This means we detect and refresh an invalid catalog immediately if a new
-        # index shows up, but we only detect the removal of an empty index
-        # the next time the available catalog is refreshed.
+        # index shows up, but we only detect the removal of an index, i.e. removal of
+        # a loaded scope, the next time the available catalog is refreshed.
         # This is a trade-off between polling the alias on every request, adding
-        # match latency, and detecting the normal cases as part of a candidate search.
+        # match latency, and detecting the normal case of an index update as part of
+        # a candidate search when multiple yente processes use the same elasticsearch.
         if indexed.describes(searched):
             break
         log.info(

@@ -101,4 +101,24 @@ class Catalog(DataCatalog[Dataset]):
                 raise YenteConfigError(f"Duplicate dataset name: {dataset_name!r}")
             catalog.make_dataset(dataset_spec)
 
+        check_scopes_disjoint(catalog)
         return catalog
+
+
+def check_scopes_disjoint(catalog: Catalog) -> None:
+    """Reject a catalog that would index a dataset in more than one scope, so
+    that the index serving a dataset is never ambiguous. A loaded scope has
+    entities to index: a dataset with `load` set but nowhere to load its
+    entities from isn't indexed. A dataset under two collections within one
+    scope is indexed once."""
+    scope_of: dict[str, str] = {}
+    for scope in catalog.datasets:
+        if not scope.model.load or scope.model.entities_url is None:
+            continue
+        for dataset in scope.datasets:
+            other = scope_of.setdefault(dataset.name, scope.name)
+            if other != scope.name:
+                raise YenteConfigError(
+                    f"Dataset {dataset.name!r} would be indexed in more than "
+                    f"one scope: {other!r} and {scope.name!r}"
+                )

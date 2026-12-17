@@ -1,12 +1,14 @@
 from pathlib import Path
 
 import pytest
+import yaml
 from followthemoney import model
 from followthemoney.names import entity_names
 from rigour.names import NamePartTag
 
+import yente.data
 from yente import settings
-from yente.data import get_available_catalog
+from yente.data import get_available_catalog, refresh_catalog
 from yente.data.dataset import Dataset
 from yente.data.loader import load_json_lines
 from yente.data.manifest import Catalog, Manifest
@@ -178,6 +180,125 @@ async def test_catalog_with_invalid_scope():
         )
 
 
+def entities(name: str) -> str:
+    return f"https://data.example.com/{name}/entities.ftm.json"
+
+
+def indexable(name: str, *children: str) -> dict:
+    return {"name": name, "children": list(children), "entities_url": entities(name)}
+
+
+# A remote catalog in which us_ofac is in both the sanctions and crime
+# collections, and every dataset has entities to index.
+OVERLAPPING_CATALOG = {
+    "datasets": [
+        indexable("default", "sanctions", "crime"),
+        indexable("sanctions", "us_ofac", "gb_hmt"),
+        indexable("crime", "us_ofac", "interpol"),
+        indexable("us_ofac"),
+        indexable("gb_hmt"),
+        indexable("interpol"),
+    ]
+}
+
+CATALOG_URL = "https://data.example.com/datasets/latest/index.json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "manifest,dataset",
+    [
+        pytest.param(
+            {"catalogs": [{"url": CATALOG_URL, "scopes": ["default", "sanctions"]}]},
+            "sanctions",
+            id="scope-inside-scope",
+        ),
+        pytest.param(
+            {"catalogs": [{"url": CATALOG_URL, "scopes": ["sanctions", "crime"]}]},
+            "us_ofac",
+            id="scopes-share-leaf",
+        ),
+        pytest.param(
+            {
+                "catalogs": [{"url": CATALOG_URL, "scope": "sanctions"}],
+                "datasets": [
+                    {
+                        "name": "watchlist",
+                        "children": ["gb_hmt"],
+                        "entities_url": entities("watchlist"),
+                        "load": True,
+                    }
+                ],
+            },
+            "gb_hmt",
+            id="manifest-collection-loaded-over-scope",
+        ),
+    ],
+)
+async def test_catalog_with_overlapping_scopes(manifest, dataset):
+    with (
+        patch_catalog_response(OVERLAPPING_CATALOG),
+        pytest.raises(YenteConfigError, match=dataset),
+    ):
+        await Catalog.load(Manifest.model_validate(manifest))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        pytest.param(
+            {"catalogs": [{"url": CATALOG_URL, "scope": "default"}]},
+            id="leaf-in-two-collections-of-one-scope",
+        ),
+        pytest.param(
+            {
+                "catalogs": [{"url": CATALOG_URL, "scope": "sanctions"}],
+                "datasets": [
+                    {
+                        "name": "full",
+                        "children": ["sanctions", "blocklist"],
+                    },
+                    {"name": "blocklist", "entities_url": entities("blocklist")},
+                ],
+            },
+            id="manifest-collection-not-loaded",
+        ),
+        pytest.param(
+            {"catalogs": [{"url": CATALOG_URL}]},
+            id="every-leaf-its-own-scope",
+        ),
+    ],
+)
+async def test_catalog_with_disjoint_scopes(manifest):
+    with patch_catalog_response(OVERLAPPING_CATALOG):
+        await Catalog.load(Manifest.model_validate(manifest))
+
+
+@pytest.mark.asyncio
+async def test_catalog_loaded_collection_over_leaves_without_entities():
+    """Like the offline example in the firewall docs: the catalog's leaves are
+    loaded by default, but have no entities to index, so only the collection
+    over them is indexed."""
+    catalog = {
+        "datasets": [{"name": "default", "children": ["us_ofac"]}, {"name": "us_ofac"}]
+    }
+    manifest = {
+        "catalogs": [{"url": CATALOG_URL}],
+        "datasets": [
+            {
+                "name": "offline",
+                "children": ["default"],
+                "entities_url": entities("offline"),
+                "load": True,
+            }
+        ],
+    }
+    with patch_catalog_response(catalog):
+        loaded = await Catalog.load(Manifest.model_validate(manifest))
+    assert loaded.require("us_ofac").model.load
+
+
 def test_get_url_local_path():
     out = get_url_local_path("http://banana.com/bla.txt")
     assert out is None
@@ -242,3 +363,38 @@ def test_expand_dates():
     expanded = expand_dates(dates)
     assert len(expanded) == 4
     assert "2022" in expanded
+
+
+@pytest.fixture
+def overlapping_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A manifest that loads a collection over a dataset it also loads."""
+    manifest = {
+        "datasets": [
+            indexable("watchlist", "blocklist") | {"load": True},
+            indexable("blocklist"),
+        ]
+    }
+    path = tmp_path / "manifest.yml"
+    path.write_text(yaml.safe_dump(manifest))
+    monkeypatch.setattr(settings, "MANIFEST", str(path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("overlapping_manifest")
+async def test_refresh_with_invalid_manifest_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(yente.data, "_available_catalog", None)
+    with pytest.raises(YenteConfigError, match="blocklist"):
+        await refresh_catalog()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("overlapping_manifest")
+async def test_refresh_with_invalid_manifest_keeps_previous_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    previous = Catalog(Dataset, {})
+    monkeypatch.setattr(yente.data, "_available_catalog", previous)
+    await refresh_catalog()
+    assert yente.data._available_catalog is previous
