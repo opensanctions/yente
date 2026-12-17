@@ -171,7 +171,6 @@ Feature: A dataset is only ever indexed in one scope
     When the available catalog is refreshed
     Then the manifest is accepted
 
-  @planned
   Scenario: Moving a dataset to another scope in one step is rejected
     Given the indexed catalog has "us_ofac" in the "sanctions" index
     And the manifest changes from loading "sanctions" to loading "default"
@@ -179,7 +178,13 @@ Feature: A dataset is only ever indexed in one scope
     Then the manifest is rejected
     And the error names "us_ofac", its scope "sanctions" and its index
 
-  @planned
+  Scenario: An index update with a dataset moving scope is skipped
+    Given the indexed catalog has "us_ofac" in the "sanctions" index
+    And the available catalog loads "default"
+    When the index update runs
+    Then an error is logged
+    And no index is built or deleted
+
   Scenario: Moving a dataset to another scope in two deploys
     Given the indexed catalog has "us_ofac" in the "sanctions" index
     When the manifest is deployed without "sanctions"
@@ -199,7 +204,6 @@ Feature: A dataset is only ever indexed in one scope
     When yente starts
     Then it fails to start
 
-  @planned
   Scenario: Instances with different manifests can't both index a dataset
     Given two yente instances share the search backend
     And one loads "sanctions" and the other loads "default"
@@ -208,7 +212,6 @@ Feature: A dataset is only ever indexed in one scope
     And only the first instance indexes its scope
     And the second instance's manifest is rejected
 
-  @planned
   Scenario: An index without a snapshot is checked by its index name
     Given an index built before scope snapshots, for the scope "sanctions"
     And the manifest changes from loading "sanctions" to loading "default"

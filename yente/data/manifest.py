@@ -105,16 +105,23 @@ class Catalog(DataCatalog[Dataset]):
         return catalog
 
 
+def loaded_scopes(catalog: Catalog) -> list[Dataset]:
+    """The datasets indexed as scopes. A loaded scope has entities to index: a
+    dataset with `load` set but nowhere to load its entities from isn't
+    indexed."""
+    return [
+        ds
+        for ds in catalog.datasets
+        if ds.model.load and ds.model.entities_url is not None
+    ]
+
+
 def check_scopes_disjoint(catalog: Catalog) -> None:
     """Reject a catalog that would index a dataset in more than one scope, so
-    that the index serving a dataset is never ambiguous. A loaded scope has
-    entities to index: a dataset with `load` set but nowhere to load its
-    entities from isn't indexed. A dataset under two collections within one
-    scope is indexed once."""
+    that the index serving a dataset is never ambiguous. A dataset under two
+    collections within one scope is indexed once."""
     scope_of: dict[str, str] = {}
-    for scope in catalog.datasets:
-        if not scope.model.load or scope.model.entities_url is None:
-            continue
+    for scope in loaded_scopes(catalog):
         for dataset in scope.datasets:
             other = scope_of.setdefault(dataset.name, scope.name)
             if other != scope.name:

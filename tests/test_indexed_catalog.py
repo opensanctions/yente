@@ -9,8 +9,14 @@ from followthemoney.exc import InvalidDatasetQuery
 
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
-from yente.search.indexed_catalog import AmbiguousDatasetsError, IndexedCatalog
+from yente.exc import YenteConfigError
+from yente.search.indexed_catalog import (
+    AmbiguousDatasetsError,
+    IndexedCatalog,
+    check_scopes_unchanged,
+)
 from yente.search.scope_snapshot import ScopeSnapshot
+from yente.search.versions import build_index_name
 
 
 async def load_catalog(tmp_path: Path, sanctions_children: list[str]) -> Catalog:
@@ -206,3 +212,54 @@ def test_datasets_in_more_than_one_index(catalogs: Catalogs, query, ambiguous):
 
 def test_datasets_in_one_index_beside_ambiguous_ones(catalogs: Catalogs):
     assert overlapping(catalogs).resolve("interpol") == {"idx-default": {"interpol"}}
+
+
+def catalog_loading(*scopes: dict) -> Catalog:
+    """A catalog loading each of the given datasets as a scope."""
+    datasets = [
+        {**ds, "entities_url": f"https://data.example.com/{ds['name']}.json"}
+        for ds in scopes
+    ]
+    return Catalog(Dataset, {"datasets": [*datasets, {"name": "us_ofac"}]})
+
+
+SANCTIONS = {"name": "sanctions", "children": ["us_ofac"], "load": True}
+DEFAULT = {"name": "default", "children": ["sanctions"], "load": True}
+
+
+def indexed_sanctions(catalog: Catalog) -> IndexedCatalog:
+    sanctions = snapshot(
+        "idx-sanctions",
+        "sanctions",
+        [{"name": "sanctions", "children": ["us_ofac"]}, {"name": "us_ofac"}],
+    )
+    return IndexedCatalog(("idx-sanctions",), catalog, [sanctions])
+
+
+@pytest.mark.parametrize(
+    "catalog",
+    [
+        pytest.param(catalog_loading(SANCTIONS), id="same-scope"),
+        pytest.param(catalog_loading(), id="scope-dropped"),
+        pytest.param(
+            catalog_loading({"name": "other", "load": True}), id="other-scope"
+        ),
+    ],
+)
+def test_scopes_unchanged(catalog: Catalog):
+    check_scopes_unchanged(indexed_sanctions(catalog), catalog)
+
+
+def test_dataset_moving_scope_rejected():
+    catalog = catalog_loading({**SANCTIONS, "load": False}, DEFAULT)
+    with pytest.raises(YenteConfigError, match="indexed in the scope 'sanctions'"):
+        check_scopes_unchanged(indexed_sanctions(catalog), catalog)
+
+
+def test_dataset_moving_scope_from_index_without_snapshot():
+    """Of an index without a snapshot, only its scope is known."""
+    catalog = catalog_loading({**SANCTIONS, "load": False}, DEFAULT)
+    index = build_index_name("sanctions", "20261217000000")
+    indexed = IndexedCatalog((index,), catalog, [])
+    with pytest.raises(YenteConfigError, match="indexed in the scope 'sanctions'"):
+        check_scopes_unchanged(indexed, catalog)

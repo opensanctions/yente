@@ -29,6 +29,11 @@ https://github.com/opensanctions/yente/issues/1281
     - collections the manifest doesn't load, like `full`, don't count
     - two specs giving the same name, across catalogs and the `datasets` section, were already rejected
   - an invalid manifest stops yente from starting. On a later refresh, the previous available catalog is kept and the error logged.
+  - a manifest that would index a dataset in another scope than the one the indexed catalog has it in is rejected
+    - moving from `sanctions` to `default` takes two deploys: one without `sanctions`, then, once its index and snapshot are gone, one adding `default`. The unavailability in between is planned rather than accidental.
+    - the rejection names the dataset, its current scope and index
+    - pre-`022` indexes without a snapshot are checked by the scope in their index name
+    - checked when the available catalog is refreshed, and again inside the indexing lock against an indexed catalog freshly built from the alias, where a rejected manifest skips the index update. Instances with different manifests can't both pass.
   - a leaf in more than one snapshot, or under a collection that is, is an invariant violation: it's logged when the indexed catalog is built, and a query selecting it gets a 503
 - race protection instead of listing the alias on every request
   - the candidate search reports the indexes it ran against, through an `_index` terms aggregation
@@ -40,13 +45,7 @@ https://github.com/opensanctions/yente/issues/1281
 
 ## Planned, not implemented
 
-- a dataset is only ever indexed in one scope, so the index serving a dataset is never ambiguous
-  - reject a manifest that would load a dataset in a different scope than the indexed catalog has it in
-    - moving from `sanctions` to `default` takes two deploys: one without `sanctions`, then, once its index and snapshot are gone, one adding `default`. The unavailability in between is planned rather than accidental.
-    - the rejection names the dataset, its current scope and index
-    - pre-`022` indexes without a snapshot are checked by the scope in their index name
-  - the checks run when the available catalog is refreshed, keeping the previous catalog and failing startup, and inside the indexing lock before indexing, against an indexed catalog freshly built from the alias, so instances with different manifests can't both pass
-  - an upstream catalog change that makes loaded scopes overlap stops catalog refreshes until the manifest changes. Make this visible in logs or metrics.
+- an upstream catalog change that makes loaded scopes overlap, or moves a dataset between loaded scopes, stops catalog refreshes until the manifest changes. Make this visible in metrics; today it's only an error log.
 - 503 for a dataset the manifest loads but no index contains yet, e.g. on first startup, after adding a scope, or added to a loaded scope since its index was built. Only the scopes a query needs count, so a scope failing to load doesn't affect queries that don't need it. A dataset the manifest doesn't know is still a 422.
 - `searched` in the `/v2/match` response: `{name, version}` per index in which the query selected a dataset
   - to decide: report from the indexed catalog (can be stale) or from the aggregation buckets (leaves out empty indexes)

@@ -1,14 +1,19 @@
 import pytest
 import pytest_asyncio
+import yaml
+from structlog.testing import capture_logs
 
+import yente.data
 from tests.conftest import (
     ZALA_MANIFEST,
     build_index_alias_name_for_fixture,
     patch_yente_catalog,
 )
 from yente import settings
+from yente.data import refresh_catalog
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
+from yente.exc import YenteConfigError
 from yente.provider import SearchProvider
 from yente.search.indexer import update_index
 from yente.search.scope_snapshot import (
@@ -16,6 +21,7 @@ from yente.search.scope_snapshot import (
     get_snapshot,
     write_snapshot,
 )
+from yente.search.versions import parse_index_name
 
 
 def scope_manifest() -> Manifest:
@@ -125,3 +131,73 @@ def test_snapshot_catalog_round_trip():
     assert loaded.require("scope").model.version == "2"
     assert loaded.require("leaf").model.version == "1"
     assert loaded.require("leaf").model.tags == ["list.sanction"]
+
+
+@pytest_asyncio.fixture
+async def zala_move(monkeypatch, search_provider: SearchProvider):
+    """zala indexed in the zala_scope scope, under an alias of its own."""
+    monkeypatch.setattr(
+        settings, "ENTITY_INDEX", build_index_alias_name_for_fixture("zala-move")
+    )
+    async with patch_yente_catalog(scope_manifest()):
+        await update_index()
+    yield
+    for index in await search_provider.get_alias_indices(settings.ENTITY_INDEX):
+        await search_provider.delete_index(index)
+
+
+async def alias_scopes(provider: SearchProvider) -> list[str]:
+    indices = await provider.get_alias_indices(settings.ENTITY_INDEX)
+    return sorted(parse_index_name(index).dataset_name for index in indices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("zala_move")
+async def test_index_update_skipped_when_dataset_moves_scope(
+    search_provider: SearchProvider,
+):
+    with capture_logs() as logs:
+        async with patch_yente_catalog(ZALA_MANIFEST):
+            await update_index()
+    assert await alias_scopes(search_provider) == ["zala_scope"]
+    [error] = [log for log in logs if log["log_level"] == "error"]
+    assert error["event"] == "Invalid manifest, skipping index update"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("zala_move")
+async def test_dataset_moves_scope_in_two_steps(search_provider: SearchProvider):
+    async with patch_yente_catalog(Manifest.model_validate({"datasets": []})):
+        await update_index()
+    assert await alias_scopes(search_provider) == []
+    async with patch_yente_catalog(ZALA_MANIFEST):
+        await update_index()
+    assert await alias_scopes(search_provider) == ["zala"]
+
+
+@pytest.fixture
+def moved_manifest(tmp_path, monkeypatch) -> None:
+    """A manifest that loads zala in a scope of its own."""
+    path = tmp_path / "manifest.yml"
+    path.write_text(yaml.safe_dump(ZALA_MANIFEST.model_dump(mode="json")))
+    monkeypatch.setattr(settings, "MANIFEST", str(path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("zala_move", "moved_manifest")
+async def test_refresh_rejects_dataset_moving_scope_at_startup(monkeypatch):
+    monkeypatch.setattr(yente.data, "_available_catalog", None)
+    with pytest.raises(YenteConfigError, match="indexed in the scope 'zala_scope'"):
+        await refresh_catalog()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("zala_move", "moved_manifest")
+async def test_refresh_keeps_catalog_when_dataset_moves_scope(monkeypatch):
+    previous = Catalog(Dataset, {})
+    monkeypatch.setattr(yente.data, "_available_catalog", previous)
+    with capture_logs() as logs:
+        await refresh_catalog()
+    assert yente.data._available_catalog is previous
+    [error] = [log for log in logs if log["log_level"] == "error"]
+    assert error["event"] == "Invalid manifest, keeping the previous catalog"
