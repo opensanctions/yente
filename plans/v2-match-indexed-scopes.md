@@ -37,6 +37,10 @@ https://github.com/opensanctions/yente/issues/1281
   - the datasets of a loaded scope with no index yet, e.g. on first startup, after adding a scope, or whose index has no snapshot, however a query selects them
   - a dataset added to an indexed scope since its index was built, only when a query names it. The scope is served as indexed until it's indexed again, so collections, tags and `not` don't select the new dataset. Otherwise every upstream addition to a scope would give tag and `not` queries a 503 until reindexing.
   - before the 503, the indexed catalog is rebuilt if it's older than 5 seconds: the request doesn't search, so it can't find out that the index has joined the alias
+- `searched` in the `/v2/match` response, as `{name, version}`, reported from the indexed catalog the search was filtered by
+  - each loaded scope in whose index the query selected datasets, with the version it was indexed at. Datasets within a scope aren't listed.
+  - each collection from the manifest's `datasets` section that the query names, with the version the manifest gives it, or none. Without one, yente would give it the time it started.
+  - an index removed since the catalog was built is still listed until the catalog is rebuilt
 - race protection instead of listing the alias on every request
   - the candidate search reports the indexes it ran against, through an `_index` terms aggregation
   - if an index is unknown to the indexed catalog, the catalog is rebuilt and the search repeated. After 2 repeats the request fails with a 503 rather than answer from the wrong catalog.
@@ -48,8 +52,6 @@ https://github.com/opensanctions/yente/issues/1281
 ## Planned, not implemented
 
 - an upstream catalog change that makes loaded scopes overlap, or moves a dataset between loaded scopes, stops catalog refreshes until the manifest changes. Make this visible in metrics; today it's only an error log.
-- `searched` in the `/v2/match` response: `{name, version}` per index in which the query selected a dataset
-  - to decide: report from the indexed catalog (can be stale) or from the aggregation buckets (leaves out empty indexes)
 - `/catalog` serving the indexed view (https://github.com/opensanctions/yente/issues/1340)
 - validate `YENTE_DEFAULT_DATASET` on startup - removed for now
 - empty loads replacing good indexes: today an empty index is rolled into the alias as a success. Options looked at so far:

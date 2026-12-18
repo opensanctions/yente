@@ -24,15 +24,22 @@ def entities_url(name: str) -> str:
     return f"https://data.example.com/{name}/entities.ftm.json"
 
 
-async def load_catalog(tmp_path: Path, sanctions_children: list[str]) -> Catalog:
+async def load_catalog(
+    tmp_path: Path, sanctions_children: list[str], sanctions_version: str
+) -> Catalog:
     """A manifest like the custom datasets example in the docs: the sanctions
     scope of a remote catalog that also has default, two datasets defined in
-    the manifest, and the manifest collection full over all three."""
+    the manifest at fixed versions, and the manifest collection full over all
+    three."""
     leaves = [*sanctions_children, "ru_cbr_banks"]
     remote = {
         "datasets": [
             {"name": "default", "children": ["sanctions", "ru_cbr_banks"]},
-            {"name": "sanctions", "children": sanctions_children},
+            {
+                "name": "sanctions",
+                "children": sanctions_children,
+                "version": sanctions_version,
+            },
             *({"name": name, "tags": ["list.sanction"]} for name in leaves),
         ]
     }
@@ -47,15 +54,18 @@ async def load_catalog(tmp_path: Path, sanctions_children: list[str]) -> Catalog
                 {
                     "name": "offshoreleaks",
                     "entities_url": entities_url("offshoreleaks"),
+                    "version": "20261201000000",
                 },
                 {
                     "name": "blocklist",
                     "tags": ["list.internal"],
                     "entities_url": entities_url("blocklist"),
+                    "version": "20261210093000",
                 },
                 {
                     "name": "full",
                     "children": ["offshoreleaks", "blocklist", "sanctions"],
+                    "version": "3",
                 },
             ],
         }
@@ -87,8 +97,8 @@ class Catalogs:
 @pytest_asyncio.fixture
 async def catalogs(tmp_path: Path) -> Catalogs:
     return Catalogs(
-        await load_catalog(tmp_path, ["us_ofac", "gb_hmt"]),
-        await load_catalog(tmp_path, ["us_ofac", "eu_fsf"]),
+        await load_catalog(tmp_path, ["us_ofac", "gb_hmt"], "20261216120000"),
+        await load_catalog(tmp_path, ["us_ofac", "eu_fsf"], "20261217060000"),
     )
 
 
@@ -336,3 +346,47 @@ def test_dataset_moving_scope_from_index_without_snapshot():
     indexed = IndexedCatalog((index,), catalog, [])
     with pytest.raises(YenteConfigError, match="indexed in the scope 'sanctions'"):
         check_scopes_unchanged(indexed, catalog)
+
+
+def searched(indexed: IndexedCatalog, query) -> list[tuple[str, str | None]]:
+    return indexed.searched(query, indexed.resolve(query))
+
+
+def test_searched(catalogs: Catalogs):
+    assert searched(catalogs.build(), "full") == [
+        ("blocklist", "20261210093000"),
+        ("full", "3"),
+        ("offshoreleaks", "20261201000000"),
+        ("sanctions", "20261216120000"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("us_ofac", id="dataset"),
+        pytest.param(["us_ofac", "gb_hmt"], id="datasets"),
+        pytest.param("#list.sanction", id="tag"),
+    ],
+)
+def test_searched_lists_scope_not_datasets(catalogs: Catalogs, query):
+    assert searched(catalogs.build(), query) == [("sanctions", "20261216120000")]
+
+
+def test_searched_manifest_collection_only_when_named(catalogs: Catalogs):
+    query = {"and": ["full", {"not": "#list.internal"}]}
+    assert searched(catalogs.build(), query) == [
+        ("full", "3"),
+        ("offshoreleaks", "20261201000000"),
+        ("sanctions", "20261216120000"),
+    ]
+    assert searched(catalogs.build(), "offshoreleaks") == [
+        ("offshoreleaks", "20261201000000")
+    ]
+
+
+def test_searched_manifest_collection_without_version(catalogs: Catalogs):
+    assert catalogs.available.manifest is not None
+    for spec in catalogs.available.manifest.datasets:
+        spec.pop("version", None)
+    assert ("full", None) in searched(catalogs.build(), "full")

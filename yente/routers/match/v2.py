@@ -25,6 +25,7 @@ from yente.data.match_v2 import (
     EntityMatchQuery,
     MatcherOptions,
     QueryEntity,
+    SearchedDataset,
     ValidationErrorResponse,
 )
 from yente.logs import get_logger
@@ -229,9 +230,9 @@ async def resolve_indexed_datasets(
     provider: SearchProvider,
     query: DatasetQuery,
     outdated: IndexedCatalog | None = None,
-) -> tuple[IndexedCatalog, set[str]]:
+) -> tuple[IndexedCatalog, dict[str, set[str]]]:
     """The indexed catalog and the names of the leaf datasets a query selects
-    in it."""
+    in it, by index."""
     indexed = await get_indexed_catalog(provider, outdated)
     # A query selecting datasets not indexed yet fails before it searches, so
     # it can't find that an index containing them has since joined the alias.
@@ -245,8 +246,7 @@ async def resolve_indexed_datasets(
             indexed = await get_indexed_catalog(provider, outdated=indexed)
         except (InvalidDatasetQuery, AmbiguousDatasetsError):
             pass
-    selected = resolve_datasets(indexed, query)
-    return indexed, set().union(*selected.values())
+    return indexed, resolve_datasets(indexed, query)
 
 
 def get_matcher_algorithm(name: str) -> type[ScoringAlgorithm]:
@@ -430,11 +430,11 @@ async def match(
     # e.g. one that replaced an index while the request was served, the
     # selection can be wrong, so the search is repeated with the catalog
     # rebuilt.
-    indexed, dataset_names = await resolve_indexed_datasets(provider, datasets_query)
+    indexed, selected = await resolve_indexed_datasets(provider, datasets_query)
     for repeat in range(MAX_SEARCH_REPEATS + 1):
         entity, query = build_match_query(
             example=example,
-            dataset_names=dataset_names,
+            dataset_names=set().union(*selected.values()),
             filters=topic_filters,
             exclude_schema=filters.exclude_schemata,
             changed_since=filters.changed_since,
@@ -463,7 +463,7 @@ async def match(
             indices=sorted(searched - set(indexed.indices)),
             repeat=repeat,
         )
-        indexed, dataset_names = await resolve_indexed_datasets(
+        indexed, selected = await resolve_indexed_datasets(
             provider, datasets_query, outdated=indexed
         )
     else:
@@ -506,4 +506,8 @@ async def match(
             schema=entity.schema.name, properties=dict(entity.properties)
         ),
         warnings=warnings,
+        searched=[
+            SearchedDataset(name=name, version=version)
+            for name, version in indexed.searched(datasets_query, selected)
+        ],
     )

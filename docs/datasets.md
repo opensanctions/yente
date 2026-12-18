@@ -93,6 +93,8 @@ Other datasets in a catalog the manifest lists can't be queried, and a query for
 
 A query that needs a dataset the manifest loads but that hasn't been indexed yet gets a 503 response, and can be retried. That's the case for every dataset of a scope that has no index yet, for example right after yente is first started or a scope was added to the manifest, however the query selects it. A dataset added to a loaded scope since the scope's index was built only gets a 503 when the query names it: until the scope is indexed again, collections and tags select its datasets as they were indexed.
 
+A `/v2/match` response lists the data its results come from in `searched`: each loaded scope in whose index the query selected datasets, with the version it was indexed at, and each collection from the manifest's `datasets` section that the query names, with the version the manifest gives it, if any.
+
 `/v2/match` uses the dataset query in `YENTE_DEFAULT_DATASET` when a request doesn't give one. It defaults to `default`, so with a manifest like the one above, set it to a dataset that can be queried, like `full`. Otherwise, requests that don't give a dataset query fail.
 
 ### Dataset versions

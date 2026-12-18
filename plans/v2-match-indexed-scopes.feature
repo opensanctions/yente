@@ -295,10 +295,24 @@ Feature: Datasets the manifest loads but no index serves yet
 
 
 Feature: The search detects indexes it doesn't know about
-  The indexed catalog is cached. Several yente instances can share one search
-  backend, so an index can join the alias while a request is served. The
-  candidate search reports the indexes it ran against, instead of the alias
-  being listed on every request.
+  Several yente instances can share one search backend, e.g. for scalability
+  or redundancy. Only one of them reindexes, usually a separate
+  `yente reindex` process, so the others aren't told when an index joins or
+  leaves the alias. Each instance caches its indexed catalog, and needs to
+  find out when it's stale.
+
+  Rather than listing the alias on every request, the candidate search
+  reports the indexes it ran against. An index the catalog doesn't describe
+  shows the catalog is stale as soon as it's searched. The cost is one
+  repeated search per instance per reindex.
+
+  The search doesn't report empty indexes, so an index missing from its report
+  may be empty rather than removed. Unless empty scopes are rejected, a
+  missing index can't be taken to mean the catalog is stale. The catalog then
+  keeps describing a removed index until it's next rebuilt: when a search
+  reports an index it doesn't describe, or the available catalog is
+  refreshed. Results are still right, since a removed index has nothing to
+  return.
 
   Scenario: An index unknown to the indexed catalog causes a rebuild and a repeated search
     Given the indexed catalog describes only the "alpha" index
@@ -315,10 +329,12 @@ Feature: The search detects indexes it doesn't know about
     And the response status is 503
     And the response doesn't contain results from the wrong catalog
 
-  Scenario: A known index the search didn't report doesn't cause a repeated search
+  Scenario: A removed index doesn't make the catalog stale until it's next rebuilt
     Given the indexed catalog describes an index that has since been removed from the alias
     When I match
-    Then the search is not repeated
+    Then the search doesn't report that index
+    And the search is not repeated
+    And the indexed catalog still describes that index
 
   Scenario: An empty index is never reported by the search
     Given an index behind the alias contains no documents
@@ -336,9 +352,92 @@ Feature: The search detects indexes it doesn't know about
     Then the next request rebuilds the indexed catalog from the alias
 
 
-@planned
 Feature: Reporting which data was searched
-  Scenario: The response lists the searched indexes
+  The response says which data the results come from:
+  - each loaded scope in whose index the query selected datasets, with the
+    version it was indexed at
+  - each collection from the manifest's `datasets` section that the query
+    names, with its version in the manifest
+
+  The report comes from the indexed catalog the search was filtered by. A
+  dataset is only ever in one index, so each selected dataset was searched in
+  exactly one of them.
+
+  Background:
+    Given the manifest loads the scopes "sanctions", "offshoreleaks" and "blocklist"
+    And it defines the collection "full" over all three at version "3", which isn't loaded itself
+    And "sanctions" is indexed at version "20261216120000"
+    And "offshoreleaks" is indexed at version "20261201000000"
+    And "blocklist" is indexed at version "20261210093000"
+
+  Scenario: The response lists the scopes and manifest collections searched
     When I match with the dataset query "full"
-    Then the response "searched" lists each index in which the query selected a dataset
-    And each entry has the index's dataset "name" and "version"
+    Then the response "searched" is:
+      | name          | version        |
+      | blocklist     | 20261210093000 |
+      | full          | 3              |
+      | offshoreleaks | 20261201000000 |
+      | sanctions     | 20261216120000 |
+
+  Scenario: A manifest collection without a version is listed without one
+    Given the manifest gives "full" no version
+    When I match with the dataset query "full"
+    Then the response "searched" lists "full" with the version null
+
+  Scenario: A manifest collection is only listed when the query names it
+    When I match with the dataset query "offshoreleaks"
+    Then the response "searched" doesn't list "full"
+
+  Scenario: Scopes in whose index the query selected nothing aren't listed
+    When I match with the dataset query "us_ofac"
+    Then the response "searched" is:
+      | name      | version        |
+      | sanctions | 20261216120000 |
+
+  Scenario: Datasets within a scope aren't listed
+    When I match with the dataset query ["us_ofac", "gb_hmt"]
+    Then the response "searched" lists only "sanctions"
+
+  Scenario: The default dataset query is reported like any other
+    Given YENTE_DEFAULT_DATASET is "full"
+    When I match without "filters.datasets"
+    Then the response "searched" lists "full", "blocklist", "offshoreleaks" and "sanctions"
+
+  Scenario: The version is the one indexed, not the available catalog's
+    Given the available catalog has since been refreshed with "sanctions" at version "20261217060000"
+    And "sanctions" hasn't been indexed again
+    When I match with the dataset query "sanctions"
+    Then the response "searched" lists "sanctions" at version "20261216120000"
+
+  Scenario: Scopes are listed whether or not they have results
+    Given no entity in "offshoreleaks" matches the query
+    When I match with the dataset query "full"
+    Then the response "searched" lists "offshoreleaks"
+
+  Scenario: The scope of an empty index is listed
+    Given the "blocklist" index has no entities
+    When I match with the dataset query "full"
+    Then the response "searched" lists "blocklist"
+
+  Scenario: A repeated search reports the rebuilt catalog
+    Given the indexed catalog was built before "sanctions" was indexed at version "20261217060000"
+    When I match with the dataset query "sanctions"
+    Then the search is repeated with the rebuilt catalog
+    And the response "searched" lists "sanctions" at version "20261217060000"
+
+  # See "The search detects indexes it doesn't know about" for why the indexed
+  # catalog can describe a removed index.
+  Scenario: The scope of an index removed since the catalog was built is still listed
+    Given the indexed catalog still describes a removed index of "old_list"
+    When I match with the dataset query "old_list"
+    Then the response "searched" lists "old_list"
+
+  Scenario: A response without matches still lists what was searched
+    Given no entity matches the query
+    When I match with the dataset query "sanctions"
+    Then the response has no results
+    And the response "searched" lists "sanctions"
+
+  Scenario: Error responses have no "searched"
+    When I match with a dataset query that gets a 422 or a 503
+    Then the response has no "searched"

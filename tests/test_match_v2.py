@@ -124,11 +124,33 @@ def test_match():
     resp = post(body)
     assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert set(data.keys()) == {"query", "results", "total", "warnings"}
+    assert set(data.keys()) == {"query", "results", "total", "warnings", "searched"}
     assert data["warnings"] == []
     assert [r["id"] for r in data["results"]] == ["alpha-person"]
     assert "match" not in data["results"][0]
     assert data["total"] == {"value": 1, "relation": "eq"}
+    assert data["searched"] == [{"name": "alpha", "version": "1"}]
+
+
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_searched_lists_scopes_and_manifest_collections():
+    """default is a manifest collection without a version."""
+    resp = post({"query": QUERY_PERSON})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["searched"] == [
+        {"name": "alpha", "version": "1"},
+        {"name": "beta", "version": "1"},
+        {"name": "default", "version": None},
+    ]
+
+
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_searched_without_matches():
+    query = {**QUERY_PERSON, "properties": {"name": ["Nobody Matches This"]}}
+    resp = post({"query": query, "filters": {"datasets": "beta"}})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["results"] == []
+    assert resp.json()["searched"] == [{"name": "beta", "version": "1"}]
 
 
 @pytest.mark.usefixtures("match_v2_dataset")

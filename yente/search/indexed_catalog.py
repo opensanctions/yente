@@ -126,8 +126,19 @@ class IndexedCatalog:
         datasets: dict[str, dict[str, Any]] = {}
         for ds in (ds for s in snapshots for ds in s.catalog["datasets"]):
             datasets.setdefault(ds["name"], ds)
-        for ds in manifest_collections(available):
+        collections = manifest_collections(available)
+        for ds in collections:
             datasets.setdefault(ds["name"], ds)
+        # The version the manifest gives each of its collections, if any. A
+        # collection without one gets a version from when yente started.
+        specs = {}
+        if available.manifest is not None:
+            specs = {spec["name"]: spec for spec in available.manifest.datasets}
+        self.collection_versions: dict[str, str | None] = {
+            ds["name"]: specs[ds["name"]].get("version") for ds in collections
+        }
+        # The scope of each index, and the version it was indexed at.
+        self.scopes = {s.index: (s.scope, scope_version(s)) for s in snapshots}
         indexed_scopes = {s.scope for s in snapshots}
         loaded = loaded_scopes(available)
         unindexed = {
@@ -216,6 +227,26 @@ class IndexedCatalog:
             if names:
                 by_index[index] = names
         return by_index
+
+    def searched(
+        self, query: DatasetQuery, selected: dict[str, set[str]]
+    ) -> list[tuple[str, str | None]]:
+        """The names and versions of the data a query searched, given the
+        datasets it selected by index: the scope of each index, and the
+        manifest collections the query names."""
+        searched = {self.scopes[index] for index in selected}
+        for name in named_datasets(query) & set(self.collection_versions):
+            searched.add((name, self.collection_versions[name]))
+        return sorted(searched, key=lambda item: item[0])
+
+
+def scope_version(snapshot: ScopeSnapshot) -> str | None:
+    """The version of a snapshot's scope when its index was built."""
+    for ds in snapshot.catalog["datasets"]:
+        if ds["name"] == snapshot.scope:
+            version: str | None = ds.get("version")
+            return version
+    return None
 
 
 def check_scopes_unchanged(indexed: IndexedCatalog, catalog: Catalog) -> None:
