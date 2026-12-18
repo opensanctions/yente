@@ -6,29 +6,32 @@ sharing a search backend can have different catalogs, so the live catalog
 doesn't necessarily describe what an index contains. A snapshot records the
 scope dataset and every dataset it contains, as used to build the index.
 
-Snapshots are stored as one document per entity index, keyed by index name, in
-an index outside the entity index namespace so that entity index cleanup
-doesn't treat it as an entity index.
+A snapshot is stored in its entity index's `_meta`, so it's created and
+deleted with the index. See plans/adr/0001-store-scope-snapshots-in-index-meta.md.
 """
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
 from followthemoney.dataset import Dataset as FTMDataset
 from pydantic import BaseModel
 
-from yente import settings
 from yente.data.dataset import Dataset
-from yente.logs import get_logger
 from yente.provider import SearchProvider
 
-log = get_logger(__name__)
+# The key of the snapshot in an entity index's `_meta`.
+SNAPSHOT_META_KEY = "scope_snapshot"
+
+# The dataset fields resolving dataset queries uses. Others, like resources
+# and descriptions, would make up most of a snapshot's size, and snapshots are
+# kept in the cluster state. auth_token in particular isn't stored.
+SNAPSHOT_FIELDS = ("name", "title", "version", "tags", "children")
 
 
 def snapshot_dataset(dataset: Dataset) -> dict[str, Any]:
-    """Leave out yente dataset fields like index_current which won't be kept up to date,
-    and auth_token which ought not to be stored in a db mostly for secrets hygiene."""
-    return FTMDataset(dataset.to_dict()).to_dict()
+    data = FTMDataset(dataset.to_dict()).to_dict()
+    return {field: data[field] for field in SNAPSHOT_FIELDS if field in data}
 
 
 class ScopeSnapshot(BaseModel):
@@ -38,9 +41,9 @@ class ScopeSnapshot(BaseModel):
     scope: str
     # When the snapshot was written, just before its index joined the alias.
     created_at: datetime
-    # The scope dataset and every dataset it contains, as serialised in a
-    # FollowTheMoney catalog. Explicitly not other datasets in the available
-    # catalog not included in the loaded scope.
+    # The scope dataset and every dataset it contains, as a FollowTheMoney
+    # catalog of their SNAPSHOT_FIELDS. Explicitly not other datasets in the
+    # available catalog not included in the loaded scope.
     catalog: dict[str, Any]
 
     @classmethod
@@ -53,79 +56,23 @@ class ScopeSnapshot(BaseModel):
             catalog={"datasets": [snapshot_dataset(ds) for ds in datasets]},
         )
 
-
-def get_snapshot_index_name() -> str:
-    return f"{settings.INDEX_NAME}-scope-snapshots"
-
-
-async def ensure_snapshot_index(provider: SearchProvider) -> None:
-    if get_snapshot_index_name() in await provider.get_all_indices():
-        return
-    await provider.create_index(
-        get_snapshot_index_name(),
-        mappings={
-            # Snapshots are only fetched by ID, so the datasets aren't indexed.
-            "dynamic": "false",
-            "properties": {
-                "index": {"type": "keyword"},
-                "scope": {"type": "keyword"},
-                "created_at": {"type": "date"},
-            },
-        },
-        settings={
-            "number_of_shards": 1,
-            "auto_expand_replicas": settings.INDEX_AUTO_REPLICAS,
-        },
-    )
+    def to_metadata(self) -> dict[str, Any]:
+        """The snapshot as stored in its index's `_meta`. A cloned index
+        inherits its source's `_meta`, so the index stored in isn't trusted to
+        be the one named in the snapshot, and the name isn't stored."""
+        return {SNAPSHOT_META_KEY: self.model_dump(mode="json", exclude={"index"})}
 
 
-async def write_snapshot(provider: SearchProvider, snapshot: ScopeSnapshot) -> None:
-    await ensure_snapshot_index(provider)
-    await provider.bulk_index(
-        [
-            {
-                "_index": get_snapshot_index_name(),
-                "_id": snapshot.index,
-                "_source": snapshot.model_dump(mode="json"),
-            }
-        ]
-    )
-
-
-async def get_snapshot(provider: SearchProvider, index: str) -> ScopeSnapshot | None:
-    """The snapshot of an entity index, or None for an index without one, e.g.
-    one built before snapshots were written."""
-    # A missing snapshot index is also reported as a missing document.
-    doc = await provider.get_document(get_snapshot_index_name(), index)
-    if doc is None:
-        return None
-    return ScopeSnapshot.model_validate(doc["_source"])
-
-
-async def delete_orphaned_snapshots(
-    provider: SearchProvider, existing_indices: set[str]
-) -> None:
-    """Delete the snapshots of entity indexes that no longer exist."""
-    snapshot_index = get_snapshot_index_name()
-    if snapshot_index not in existing_indices:
-        return
-    # Search only sees refreshed changes. Without the refresh, snapshots this
-    # cleanup already deleted are found again, and deleting a missing
-    # document fails the bulk request.
-    await provider.refresh(snapshot_index)
-    # There is one snapshot per existing entity index, plus those left behind
-    # by deleted ones, so this is well below the result window.
-    response = await provider.search(
-        index=snapshot_index,
-        query={"match_all": {}},
-        size=settings.MAX_RESULTS,
-    )
-    actions: list[dict[str, Any]] = []
-    for hit in response["hits"]["hits"]:
-        if hit["_id"] not in existing_indices:
-            log.info("Deleting orphaned scope snapshot", index=hit["_id"])
-            actions.append(
-                {"_op_type": "delete", "_index": snapshot_index, "_id": hit["_id"]}
-            )
-    if actions:
-        await provider.bulk_index(actions)
+async def get_snapshots(
+    provider: SearchProvider, indices: Iterable[str]
+) -> dict[str, ScopeSnapshot]:
+    """The snapshots of the given entity indexes, by index name. An index
+    without one, e.g. one built before snapshots were written, is left out."""
+    names = ",".join(indices)
+    if not names:
+        return {}
+    metadata = await provider.get_index_metadata(names, SNAPSHOT_META_KEY)
+    return {
+        index: ScopeSnapshot.model_validate({**value, "index": index})
+        for index, value in metadata.items()
+    }

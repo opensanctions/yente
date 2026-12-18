@@ -45,11 +45,7 @@ from yente.search.mapping import (
     NAME_VARIANTS_FIELD,
     make_entity_mapping,
 )
-from yente.search.scope_snapshot import (
-    ScopeSnapshot,
-    delete_orphaned_snapshots,
-    write_snapshot,
-)
+from yente.search.scope_snapshot import ScopeSnapshot
 from yente.search.versions import (
     IndexInfo,
     build_index_name,
@@ -298,10 +294,11 @@ async def index_entities(
     index_metadata: dict[str, Any] = {}
     if dataset.model.last_export is not None:
         index_metadata["last_export"] = dataset.model.last_export.isoformat()
-    await provider.set_index_metadata(next_index, index_metadata)
     # Written before the index joins the alias, so that every index a search
     # can reach has its snapshot.
-    await write_snapshot(provider, ScopeSnapshot.from_dataset(next_index, dataset))
+    snapshot = ScopeSnapshot.from_dataset(next_index, dataset)
+    index_metadata.update(snapshot.to_metadata())
+    await provider.set_index_metadata(next_index, index_metadata)
 
     await provider.refresh(index=next_index)
     dataset_prefix = build_index_name_prefix(dataset.name)
@@ -328,10 +325,9 @@ async def index_entities(
 
 async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None:
     aliased = await provider.get_alias_indices(settings.ENTITY_INDEX)
-    all_indices = await provider.get_all_indices()
     # Maps each index to delete to the reason and, if the name parses, its info.
     to_delete: dict[str, tuple[str, IndexInfo | None]] = {}
-    for index in all_indices:
+    for index in await provider.get_all_indices():
         if not index.startswith(settings.ENTITY_INDEX):
             continue
         # The lock and audit log indices live in the same namespace and shouldn't be garbage collected
@@ -353,15 +349,8 @@ async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None
             message = f"Deleting index {index} due to non-scope dataset"
             to_delete[index] = (message, index_info)
 
-    if to_delete:
-        await delete_indices(provider, to_delete)
-    remaining = set(all_indices) - set(to_delete)
-    await delete_orphaned_snapshots(provider, remaining)
-
-
-async def delete_indices(
-    provider: SearchProvider, to_delete: dict[str, tuple[str, IndexInfo | None]]
-) -> None:
+    if not to_delete:
+        return
     if not settings.TESTING:
         # An in-flight search resolves the alias once and then reads the index
         # in its fetch phase. Deleting the index before that phase ends fails

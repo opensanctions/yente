@@ -5,11 +5,10 @@ https://github.com/opensanctions/yente/issues/1281
 ## Decided
 
 - scope snapshots (71e85b2)
-  - when an index is built, its scope and every dataset under it are stored as a snapshot in `{INDEX_NAME}-scope-snapshots`
+  - when an index is built, its scope and every dataset under it are stored as a snapshot in the index's `_meta` ([ADR 1](adr/0001-store-scope-snapshots-in-index-meta.md))
     - the snapshot is written before the index joins the alias, so every index a search can reach has one
-    - datasets are stored as FtM datasets, which leaves out yente-only fields like `index_current` and `auth_token`
+    - datasets are stored with only the fields query resolution uses: name, title, version, tags and children. `auth_token` isn't stored.
     - datasets outside the loaded scope aren't included
-  - snapshots of deleted indexes are removed during index cleanup
 - `/v2/match` resolves dataset queries against what's indexed, not the available catalog (b49da4d, plus the merged catalog)
   - the global catalog is renamed `available_catalog`, and it keeps the `Manifest` it was loaded from
   - queryable:

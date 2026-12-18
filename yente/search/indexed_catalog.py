@@ -49,7 +49,7 @@ from yente.data.manifest import Catalog, loaded_scopes
 from yente.exc import YenteConfigError
 from yente.logs import get_logger
 from yente.provider import SearchProvider
-from yente.search.scope_snapshot import ScopeSnapshot, get_snapshot, snapshot_dataset
+from yente.search.scope_snapshot import ScopeSnapshot, get_snapshots, snapshot_dataset
 from yente.search.versions import parse_index_name
 
 log = get_logger(__name__)
@@ -281,9 +281,10 @@ async def check_indexed_scopes(provider: SearchProvider, catalog: Catalog) -> No
 async def build_indexed_catalog(
     provider: SearchProvider, indices: tuple[str, ...], available: Catalog
 ) -> IndexedCatalog:
+    found = await get_snapshots(provider, indices)
     snapshots: list[ScopeSnapshot] = []
     for index in indices:
-        snapshot = await get_snapshot(provider, index)
+        snapshot = found.get(index)
         if snapshot is None:
             log.warning("Index has no scope snapshot", index=index)
             continue

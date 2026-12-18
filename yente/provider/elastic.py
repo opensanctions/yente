@@ -193,16 +193,17 @@ class ElasticSearchProvider(SearchProvider):
         except (ApiError, TransportError) as te:
             raise SearchProviderError(f"Could not set index metadata: {te}") from te
 
-    async def get_index_metadata(self, index: str) -> dict[str, Any]:
+    async def get_index_metadata(self, index: str, key: str) -> dict[str, Any]:
         try:
-            response = await self.client().indices.get_mapping(index=index)
+            response = await self.client().indices.get_mapping(
+                index=index,
+                filter_path=f"*.mappings._meta.{key}",
+                ignore_unavailable=True,
+            )
         except (NotFoundError, ApiError, TransportError) as exc:
             raise SearchProviderError(f"Could not get index metadata: {exc}") from exc
-        body = response.body if hasattr(response, "body") else response
-        index_block = body.get(index, {})
-        mappings = index_block.get("mappings", {})
-        meta = mappings.get("_meta", {})
-        return cast(dict[str, Any], meta)
+        body = cast(dict[str, Any], response.body)
+        return {name: block["mappings"]["_meta"][key] for name, block in body.items()}
 
     async def exists_index_alias(self, alias: str, index: str) -> bool:
         """Check if an index exists and is linked into the given alias."""

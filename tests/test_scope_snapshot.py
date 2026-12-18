@@ -16,11 +16,7 @@ from yente.data.manifest import Catalog, Manifest
 from yente.exc import YenteConfigError
 from yente.provider import SearchProvider
 from yente.search.indexer import update_index
-from yente.search.scope_snapshot import (
-    ScopeSnapshot,
-    get_snapshot,
-    write_snapshot,
-)
+from yente.search.scope_snapshot import ScopeSnapshot, get_snapshots
 from yente.search.versions import parse_index_name
 
 
@@ -65,8 +61,7 @@ async def zala_scope_index(monkeypatch, search_provider: SearchProvider):
 async def test_indexing_writes_snapshot(
     zala_scope_index: str, search_provider: SearchProvider
 ):
-    snapshot = await get_snapshot(search_provider, zala_scope_index)
-    assert snapshot is not None
+    [snapshot] = (await get_snapshots(search_provider, [zala_scope_index])).values()
     assert snapshot.index == zala_scope_index
     assert snapshot.scope == "zala_scope"
     names = [ds["name"] for ds in snapshot.catalog["datasets"]]
@@ -80,26 +75,13 @@ async def test_indexing_writes_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_orphaned_snapshots_deleted(
-    zala_scope_index: str, search_provider: SearchProvider
-):
-    orphan = f"{settings.ENTITY_INDEX}-gone-022a041103-1"
-    snapshot = await get_snapshot(search_provider, zala_scope_index)
-    assert snapshot is not None
-    await write_snapshot(
-        search_provider, ScopeSnapshot(**{**snapshot.model_dump(), "index": orphan})
-    )
-    assert await get_snapshot(search_provider, orphan) is not None
-
-    async with patch_yente_catalog(scope_manifest()):
-        await update_index()
-    assert await get_snapshot(search_provider, orphan) is None
-    assert await get_snapshot(search_provider, zala_scope_index) is not None
+async def test_get_snapshots_of_unknown_index(search_provider: SearchProvider):
+    assert await get_snapshots(search_provider, ["no-such-index"]) == {}
 
 
 @pytest.mark.asyncio
-async def test_get_snapshot_of_unknown_index(search_provider: SearchProvider):
-    assert await get_snapshot(search_provider, "no-such-index") is None
+async def test_get_snapshots_of_no_indices(search_provider: SearchProvider):
+    assert await get_snapshots(search_provider, []) == {}
 
 
 def test_snapshot_catalog_round_trip():
@@ -115,7 +97,15 @@ def test_snapshot_catalog_round_trip():
                     "auth_token": "secret-token",
                     "load": True,
                 },
-                {"name": "leaf", "version": "1", "tags": ["list.sanction"]},
+                {
+                    "name": "leaf",
+                    "version": "1",
+                    "tags": ["list.sanction"],
+                    "description": "A long description",
+                    "resources": [
+                        {"name": "entities.ftm.json", "url": "https://example.com/e"}
+                    ],
+                },
             ]
         },
     )
@@ -123,7 +113,14 @@ def test_snapshot_catalog_round_trip():
     catalog.require("scope").model.index_version = "1"
     snapshot = ScopeSnapshot.from_dataset("index", catalog.require("scope"))
     for data in snapshot.catalog["datasets"]:
-        for field in ("index_version", "index_current", "load", "entities_url"):
+        for field in (
+            "index_version",
+            "index_current",
+            "load",
+            "entities_url",
+            "description",
+            "resources",
+        ):
             assert field not in data
     assert "secret-token" not in snapshot.model_dump_json()
     loaded = Catalog(Dataset, snapshot.catalog)

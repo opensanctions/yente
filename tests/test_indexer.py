@@ -81,8 +81,8 @@ async def test_index_entities_writes_last_export_to_metadata(
     dataset = catalog.require("zala")
     assert dataset.model.version is not None
     index = build_index_name(dataset.name, dataset.model.version)
-    metadata = await search_provider.get_index_metadata(index)
-    assert metadata.get("last_export") == dataset.model.last_export.isoformat()
+    metadata = await search_provider.get_index_metadata(index, "last_export")
+    assert metadata == {index: dataset.model.last_export.isoformat()}
 
 
 @pytest.mark.asyncio

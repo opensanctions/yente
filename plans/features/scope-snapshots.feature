@@ -10,7 +10,7 @@ Feature: Scope snapshots
 
   Scenario: Building an index writes its snapshot
     When the "sanctions" index is built
-    Then a scope snapshot is stored under the new index's name
+    Then the new index records its scope
     And it contains "sanctions", "us_ofac" and "gb_hmt"
     And it does not contain "ru_cbr_banks"
 
@@ -18,15 +18,10 @@ Feature: Scope snapshots
     When the "sanctions" index is built
     Then its snapshot exists before the index is added to the entity alias
 
-  Scenario: Snapshots don't store yente-only or secret fields
-    When a scope snapshot is written
-    Then its datasets are serialised as FollowTheMoney datasets
-    And they don't include "index_current", "index_version" or "auth_token"
-
-  Scenario: Snapshots of deleted indexes are removed
-    Given an index has been deleted by index cleanup
-    When index cleanup runs
-    Then the snapshot of the deleted index is removed
+  Scenario: Snapshots don't store secrets
+    Given the manifest gives "sanctions" an "auth_token"
+    When the "sanctions" index is built
+    Then its snapshot doesn't include the "auth_token"
 
   Scenario: Existing indexes are rebuilt to get snapshots
     Given an index built before snapshots were written

@@ -23,11 +23,7 @@ from yente.routers.match.v2 import (
 )
 from yente.search.indexed_catalog import IndexedCatalog
 from yente.search.indexer import update_index
-from yente.search.scope_snapshot import (
-    get_snapshot,
-    get_snapshot_index_name,
-    write_snapshot,
-)
+from yente.search.scope_snapshot import get_snapshots
 
 from .conftest import build_index_alias_name_for_fixture, client, patch_yente_catalog
 
@@ -584,17 +580,13 @@ async def match_v2_without_snapshots(match_v2_dataset, search_provider: SearchPr
     """The fixture's indexes, as if built before scope snapshots were written.
     The snapshots are restored afterwards, since the indexes are reused."""
     indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
-    snapshots = [await get_snapshot(search_provider, index) for index in indices]
-    await search_provider.bulk_index(
-        [
-            {"_op_type": "delete", "_index": get_snapshot_index_name(), "_id": index}
-            for index in indices
-        ]
-    )
+    snapshots = await get_snapshots(search_provider, indices)
+    assert set(snapshots) == set(indices)
+    for index in indices:
+        await search_provider.set_index_metadata(index, {})
     yield
-    for snapshot in snapshots:
-        assert snapshot is not None
-        await write_snapshot(search_provider, snapshot)
+    for index, snapshot in snapshots.items():
+        await search_provider.set_index_metadata(index, snapshot.to_metadata())
 
 
 @pytest.mark.usefixtures("match_v2_without_snapshots")
@@ -617,8 +609,7 @@ async def outdated_indexed_catalog(
     """An indexed catalog built before beta's index joined the alias."""
     indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
     [alpha_index] = [index for index in indices if "-alpha-" in index]
-    snapshot = await get_snapshot(search_provider, alpha_index)
-    assert snapshot is not None
+    snapshot = (await get_snapshots(search_provider, [alpha_index]))[alpha_index]
     available = await yente.data.get_available_catalog()
     outdated = IndexedCatalog((alpha_index,), available, [snapshot])
     monkeypatch.setattr(yente.search.indexed_catalog, "_indexed_catalog", outdated)
@@ -672,11 +663,8 @@ async def indexed_catalog_with_removed_index(
     """An indexed catalog built while an index, since removed, was behind the
     alias."""
     indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
-    snapshots = []
-    for index in indices:
-        snapshot = await get_snapshot(search_provider, index)
-        assert snapshot is not None
-        snapshots.append(snapshot)
+    snapshots = list((await get_snapshots(search_provider, indices)).values())
+    assert len(snapshots) == len(indices)
     available = await yente.data.get_available_catalog()
     removed = f"{settings.ENTITY_INDEX}-removed-022a041103-1"
     built = IndexedCatalog(tuple(sorted([*indices, removed])), available, snapshots)
@@ -831,8 +819,7 @@ async def ambiguous_indexed_catalog(
     """An indexed catalog in which alpha is in the snapshots of two indexes."""
     indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
     [alpha_index] = [index for index in indices if "-alpha-" in index]
-    snapshot = await get_snapshot(search_provider, alpha_index)
-    assert snapshot is not None
+    snapshot = (await get_snapshots(search_provider, [alpha_index]))[alpha_index]
     copy = snapshot.model_copy(update={"index": f"{alpha_index}-copy"})
     available = await yente.data.get_available_catalog()
     ambiguous = IndexedCatalog((alpha_index, copy.index), available, [snapshot, copy])
