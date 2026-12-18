@@ -9,6 +9,7 @@ from typing import Any
 from followthemoney import registry
 from followthemoney.exc import FollowTheMoneyException
 from followthemoney.names import entity_names
+from normality import slugify
 
 from yente import settings
 from yente.data import get_catalog
@@ -68,6 +69,19 @@ class RetainedIndex:
     info: IndexInfo
     indexed_at: str
     is_active: bool
+
+
+class RollbackError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class RollbackResult:
+    dataset: str
+    target_index: str
+    target_version: str
+    previous_index: str | None
+    changed: bool
 
 
 def is_complete_index(index_info: IndexInfo, metadata: dict[str, Any]) -> bool:
@@ -572,6 +586,184 @@ async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None
             to_delete[excess.index] = (message, excess.info)
 
     await delete_indices_with_grace_period(provider, to_delete)
+
+
+async def list_rollback_candidates(
+    provider: SearchProvider,
+    dataset_name: str,
+) -> list[RetainedIndex]:
+    """Return the active index and eligible retained indices for `dataset_name`,
+    ordered newest-first by `(indexed_at, dataset_version)`."""
+    aliased = set(await provider.get_alias_indices(settings.ENTITY_INDEX))
+    dataset_indices: list[tuple[str, IndexInfo, bool]] = []
+
+    for index in await provider.get_all_indices():
+        if not index.startswith(settings.ENTITY_INDEX):
+            continue
+        if index in [get_audit_log_index_name(), get_lock_index_name()]:
+            continue
+        try:
+            index_info = parse_index_name(index)
+        except ValueError:
+            continue
+        if index_info.dataset_name != dataset_name:
+            continue
+        dataset_indices.append((index, index_info, index in aliased))
+
+    active_system_versions = [
+        info.system_version for _, info, is_active in dataset_indices if is_active
+    ]
+    current_system_version = get_system_version()
+    if current_system_version in active_system_versions:
+        expected_system_version = current_system_version
+    elif active_system_versions:
+        expected_system_version = max(active_system_versions)
+    else:
+        expected_system_version = current_system_version
+
+    candidates: list[RetainedIndex] = []
+    for index, index_info, is_active in dataset_indices:
+        if index_info.system_version != expected_system_version:
+            continue
+        metadata = await provider.get_index_metadata(index)
+        if not is_active and not is_complete_index(index_info, metadata):
+            continue
+        candidates.append(
+            RetainedIndex(
+                index=index,
+                info=index_info,
+                indexed_at=str(metadata.get(META_INDEXED_AT) or ""),
+                is_active=is_active,
+            )
+        )
+
+    candidates.sort(key=retained_index_sort_key, reverse=True)
+    return candidates
+
+
+def select_rollback_target(
+    candidates: list[RetainedIndex],
+    dataset_name: str,
+    target_version: str | None = None,
+) -> tuple[RetainedIndex, RetainedIndex | None]:
+    active = next((entry for entry in candidates if entry.is_active), None)
+    eligible_old = [entry for entry in candidates if not entry.is_active]
+
+    if target_version is not None:
+        normalized_target = slugify(target_version, "-")
+        matched_versions = {target_version}
+        if normalized_target is not None:
+            matched_versions.add(normalized_target)
+
+        if active is not None and active.info.dataset_version in matched_versions:
+            return (active, active)
+
+        for entry in eligible_old:
+            if entry.info.dataset_version in matched_versions:
+                return (entry, active)
+
+        raise RollbackError(
+            f"No eligible retained index found for dataset '{dataset_name}' "
+            f"version '{target_version}'."
+        )
+
+    if not eligible_old:
+        raise RollbackError(
+            f"No eligible retained indices found for dataset '{dataset_name}'."
+        )
+
+    if active is not None:
+        active_key = retained_index_sort_key(active)
+        earlier = [
+            entry
+            for entry in eligible_old
+            if retained_index_sort_key(entry) < active_key
+        ]
+        if earlier:
+            return (earlier[0], active)
+
+    return (eligible_old[0], active)
+
+
+async def rollback_index(
+    provider: SearchProvider,
+    dataset_name: str,
+    target_version: str | None = None,
+) -> RollbackResult:
+    """Atomically move `settings.ENTITY_INDEX` for `dataset_name` to an eligible
+    retained index while holding the distributed reindex lock."""
+    if not dataset_name or "-" in dataset_name:
+        raise RollbackError(f"Invalid dataset name: '{dataset_name}'.")
+
+    lock_session = await acquire_lock(provider)
+    if not lock_session:
+        raise RollbackError(
+            "Failed to acquire reindex lock; another reindex or rollback may be running."
+        )
+    try:
+        candidates = await list_rollback_candidates(provider, dataset_name)
+        target, active = select_rollback_target(
+            candidates, dataset_name, target_version=target_version
+        )
+        if target.is_active:
+            log.info(
+                "Dataset is already active at requested version",
+                dataset=dataset_name,
+                version=target.info.dataset_version,
+                index=target.index,
+            )
+            return RollbackResult(
+                dataset=dataset_name,
+                target_index=target.index,
+                target_version=target.info.dataset_version,
+                previous_index=target.index,
+                changed=False,
+            )
+
+        alias = settings.ENTITY_INDEX
+        if active is not None:
+            await backfill_active_index_metadata(
+                provider,
+                alias,
+                dataset_name,
+                active.info.system_version,
+                datetime.now(UTC).isoformat(),
+                exclude_index=target.index,
+            )
+        dataset_prefix = build_index_name_prefix(dataset_name)
+        await provider.rollover_index(
+            alias,
+            target.index,
+            prefix=f"{dataset_prefix}-",
+        )
+        previous_label = active.index if active is not None else "none"
+        await audit_log.log_audit_message(
+            provider,
+            AuditLogEventType.INDEX_ALIAS_ROLLBACK,
+            index=target.index,
+            dataset=dataset_name,
+            dataset_version=target.info.dataset_version,
+            message=(
+                f"Rolled back alias {alias} for {dataset_name} "
+                f"from {previous_label} to {target.index}"
+            ),
+        )
+        log.info(
+            f"Rolled back alias {alias} to index",
+            dataset=dataset_name,
+            previous_index=previous_label,
+            index=target.index,
+        )
+        await update_dataset_version_metric(dataset_name, target.index, provider)
+        return RollbackResult(
+            dataset=dataset_name,
+            target_index=target.index,
+            target_version=target.info.dataset_version,
+            previous_index=active.index if active is not None else None,
+            changed=True,
+        )
+    finally:
+        await release_lock(provider, lock_session)
 
 
 async def update_index(force: bool = False) -> None:

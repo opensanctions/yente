@@ -11,10 +11,16 @@ from yente import settings
 from yente.app import create_app
 from yente.logs import configure_logging, get_logger
 from yente.provider import with_provider
+from yente.provider.exc import SearchProviderError
 from yente.search.audit_log import (
     get_all_audit_log_messages,
 )
-from yente.search.indexer import update_index
+from yente.search.indexer import (
+    RollbackError,
+    list_rollback_candidates,
+    rollback_index,
+    update_index,
+)
 
 log = get_logger("yente")
 
@@ -63,6 +69,76 @@ async def _clear_index() -> None:
 def clear_index() -> None:
     configure_logging()
     asyncio.run(_clear_index())
+
+
+@cli.command(
+    "rollback",
+    help="Roll back a dataset alias to a previously retained index",
+)
+@click.argument("dataset")
+@click.option(
+    "--version",
+    "version",
+    default=None,
+    help="Target dataset version to activate (default: previous retained version)",
+)
+@click.option(
+    "--list",
+    "list_only",
+    is_flag=True,
+    default=False,
+    help="List the active index and eligible retained indices without modifying aliases",
+)
+def rollback(dataset: str, version: str | None, list_only: bool) -> None:
+    if list_only and version is not None:
+        raise click.UsageError("--list and --version cannot be used together.")
+    configure_logging()
+
+    async def _rollback() -> None:
+        async with with_provider() as provider:
+            if list_only:
+                candidates = await list_rollback_candidates(provider, dataset)
+                if not candidates:
+                    click.echo(f"No eligible indices found for dataset '{dataset}'.")
+                    return
+                console = Console()
+                table = Table(show_lines=True)
+                table.add_column("Index", style="green")
+                table.add_column("Version", style="cyan")
+                table.add_column("Indexed At", style="magenta")
+                table.add_column("Status", style="white")
+                for entry in candidates:
+                    table.add_row(
+                        entry.index,
+                        entry.info.dataset_version,
+                        entry.indexed_at or "-",
+                        "active" if entry.is_active else "retained",
+                    )
+                console.print(table)
+                return
+
+            result = await rollback_index(provider, dataset, target_version=version)
+            if not result.changed:
+                click.echo(
+                    f"Dataset '{result.dataset}' is already active on version "
+                    f"'{result.target_version}' ({result.target_index})."
+                )
+                return
+            click.echo(
+                f"Rolled back dataset '{result.dataset}' to version "
+                f"'{result.target_version}' ({result.target_index})."
+            )
+            click.echo(
+                "Warning: pause automatic reindexing (YENTE_AUTO_REINDEX / cron) "
+                "or pin the manifest dataset version before the next reindex, "
+                "otherwise yente will re-index the newer version."
+            )
+
+    try:
+        asyncio.run(_rollback())
+    except (RollbackError, SearchProviderError) as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
 
 
 @cli.command(

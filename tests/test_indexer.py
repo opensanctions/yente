@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from click.testing import CliRunner
 
 from tests.conftest import (
     PARTEISPENDEN_MANIFEST,
@@ -13,16 +14,26 @@ from tests.conftest import (
     patch_yente_catalog,
 )
 from yente import settings
+from yente.cli import cli
 from yente.data import get_catalog
 from yente.data.manifest import Manifest
 from yente.data.metrics import update_dataset_version_metric
 from yente.provider import SearchProvider
+from yente.search.audit_log import (
+    AuditLogEventType,
+    get_all_audit_log_messages,
+    get_audit_log_index_name,
+)
 from yente.search.indexer import (
     META_INDEXED_AT,
     META_INDEXED_VERSION,
+    RollbackError,
     delete_old_indices,
+    list_rollback_candidates,
+    rollback_index,
     update_index,
 )
+from yente.search.lock import acquire_lock, release_lock
 from yente.search.mapping import INDEX_SETTINGS, make_entity_mapping
 from yente.search.versions import build_index_name, parse_index_name
 
@@ -530,3 +541,297 @@ async def test_no_pre_build_pruning_on_noop_or_in_place_force_reindex(
     async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
         await update_index(force=True)
     assert await _list_entity_indices(search_provider, alias) == {index_v1, index_v2}
+
+
+@pytest.mark.asyncio
+async def test_rollback_default_version_undo_audit_log_and_metric(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "rollback-flow")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 2)
+
+    async with patch_yente_catalog(
+        _manifest_for_version(
+            ZALA_MANIFEST, "2026.05.15_v1", last_export_iso=INITIAL_LAST_EXPORT_ISO
+        )
+    ):
+        await update_index()
+    async with patch_yente_catalog(
+        _manifest_for_version(
+            ZALA_MANIFEST, "2026.06.10_v2", last_export_iso=UPDATED_LAST_EXPORT_ISO
+        )
+    ):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "2026.05.15_v1")
+    index_v2 = build_index_name("zala", "2026.06.10_v2")
+
+    # Default rollback moves alias from v2 back to v1, updates gauge, and logs audit entry.
+    result = await rollback_index(search_provider, "zala")
+    assert result.changed is True
+    assert result.target_index == index_v1
+    assert result.previous_index == index_v2
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v1}
+    gauge_values = _gauge_values_by_dataset("yente.data.indexed_dataset_version_time")
+    assert gauge_values.get("zala") == int(
+        datetime.fromisoformat(INITIAL_LAST_EXPORT_ISO).timestamp()
+    )
+
+    await search_provider.refresh(get_audit_log_index_name())
+    audit_entries = await get_all_audit_log_messages(search_provider)
+    rollback_entries = [
+        entry
+        for entry in audit_entries
+        if entry.event_type == AuditLogEventType.INDEX_ALIAS_ROLLBACK
+        and entry.index == index_v1
+    ]
+    assert len(rollback_entries) == 1
+    assert index_v2 in rollback_entries[0].message
+    assert index_v1 in rollback_entries[0].message
+
+    # Rolling back to the already-active version is a no-op with no new audit entry.
+    noop_result = await rollback_index(
+        search_provider, "zala", target_version="2026.05.15_v1"
+    )
+    assert noop_result.changed is False
+    assert noop_result.target_index == index_v1
+    await search_provider.refresh(get_audit_log_index_name())
+    after_noop_entries = [
+        entry
+        for entry in await get_all_audit_log_messages(search_provider)
+        if entry.event_type == AuditLogEventType.INDEX_ALIAS_ROLLBACK
+        and entry.index == index_v1
+    ]
+    assert len(after_noop_entries) == 1
+
+    # Explicit --version allows switching forward again (raw un-slugified version accepted).
+    undo_result = await rollback_index(
+        search_provider, "zala", target_version="2026.06.10_v2"
+    )
+    assert undo_result.changed is True
+    assert undo_result.target_index == index_v2
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v2}
+
+
+@pytest.mark.asyncio
+async def test_rollback_default_selects_only_retained_when_none_earlier(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "rollback-double")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    index_v2 = build_index_name("zala", "v2")
+
+    first = await rollback_index(search_provider, "zala")
+    assert first.target_index == index_v1
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v1}
+
+    # With only v2 unaliased (indexed_at newer than v1), default rollback selects v2.
+    second = await rollback_index(search_provider, "zala")
+    assert second.target_index == index_v2
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v2}
+
+
+@pytest.mark.asyncio
+async def test_rollback_does_not_detach_sibling_dataset_with_shared_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "rollback-prefix")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    zala_ds = ZALA_MANIFEST.model_dump(mode="json")["datasets"][0]
+    sibling_ds = dict(zala_ds)
+    sibling_ds["name"] = "zala_extra"
+    sibling_ds["version"] = "s1"
+
+    ds_v1 = dict(zala_ds)
+    ds_v1["version"] = "v1"
+    async with patch_yente_catalog(
+        Manifest.model_validate({"datasets": [ds_v1, sibling_ds]})
+    ):
+        await update_index()
+
+    ds_v2 = dict(zala_ds)
+    ds_v2["version"] = "v2"
+    async with patch_yente_catalog(
+        Manifest.model_validate({"datasets": [ds_v2, sibling_ds]})
+    ):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    sibling_index = build_index_name("zala_extra", "s1")
+    assert set(await search_provider.get_alias_indices(alias)) == {
+        build_index_name("zala", "v2"),
+        sibling_index,
+    }
+
+    await rollback_index(search_provider, "zala")
+    assert set(await search_provider.get_alias_indices(alias)) == {
+        index_v1,
+        sibling_index,
+    }
+
+
+@pytest.mark.asyncio
+async def test_rollback_lock_contention_and_invalid_targets_do_not_mutate_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "rollback-errors")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    # Create incomplete and format-incompatible unaliased indices.
+    incomplete_index = build_index_name("zala", "v2")
+    incompatible_index = f"{alias}-zala-000a000000-v0"
+    for bad in (incomplete_index, incompatible_index):
+        await search_provider.create_index(
+            bad, mappings=make_entity_mapping(), settings=INDEX_SETTINGS
+        )
+    await search_provider.set_index_metadata(
+        incompatible_index,
+        {
+            META_INDEXED_VERSION: "v0",
+            META_INDEXED_AT: "2025-01-01T00:00:00+00:00",
+        },
+    )
+
+    # No eligible old indices exist (incomplete and incompatible are excluded).
+    with pytest.raises(RollbackError, match="No eligible retained indices"):
+        await rollback_index(search_provider, "zala")
+    with pytest.raises(RollbackError, match="version 'v2'"):
+        await rollback_index(search_provider, "zala", target_version="v2")
+    with pytest.raises(RollbackError, match="version 'v0'"):
+        await rollback_index(search_provider, "zala", target_version="v0")
+    with pytest.raises(RollbackError, match="version 'missing'"):
+        await rollback_index(search_provider, "zala", target_version="missing")
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v1}
+
+    # Lock contention must abort rollback without changing alias.
+    held_lock = await acquire_lock(search_provider)
+    assert held_lock is not None
+    try:
+        with pytest.raises(RollbackError, match="Failed to acquire reindex lock"):
+            await rollback_index(search_provider, "zala")
+    finally:
+        await release_lock(search_provider, held_lock)
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v1}
+
+
+@pytest.mark.asyncio
+async def test_rollback_matches_active_index_system_version_under_version_skew(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "rollback-skew")
+    old_sys_ver = "016a040902"
+    old_v1 = f"{alias}-zala-{old_sys_ver}-v1"
+    old_v2 = f"{alias}-zala-{old_sys_ver}-v2"
+
+    for idx, ver, ts in (
+        (old_v1, "v1", "2026-05-01T00:00:00+00:00"),
+        (old_v2, "v2", "2026-05-02T00:00:00+00:00"),
+    ):
+        await search_provider.create_index(
+            idx, mappings=make_entity_mapping(), settings=INDEX_SETTINGS
+        )
+        await search_provider.set_index_metadata(
+            idx, {META_INDEXED_VERSION: ver, META_INDEXED_AT: ts}
+        )
+    await search_provider.rollover_index(alias, old_v2, prefix=f"{alias}-zala-")
+
+    # Local binary runs current system_version (021...), while live cluster runs 016...
+    candidates = await list_rollback_candidates(search_provider, "zala")
+    assert [c.index for c in candidates] == [old_v2, old_v1]
+
+    result = await rollback_index(search_provider, "zala")
+    assert result.target_index == old_v1
+    assert set(await search_provider.get_alias_indices(alias)) == {old_v1}
+
+
+def test_cli_rollback_list_swap_noop_and_errors(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+
+    import yente.cli
+
+    alias = _isolated_entity_alias(monkeypatch, "cli-rollback")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+    monkeypatch.setattr(yente.cli, "configure_logging", lambda: None)
+
+    async def _seed() -> None:
+        async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+            await update_index()
+        async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+            await update_index()
+
+    asyncio.run(_seed())
+    runner = CliRunner()
+
+    # --list and --version together must fail with usage error.
+    conflict = runner.invoke(cli, ["rollback", "zala", "--list", "--version", "v1"])
+    assert conflict.exit_code != 0
+    assert "--list and --version cannot be used together" in conflict.output
+
+    # --list succeeds without loading YENTE_MANIFEST (settings.MANIFEST is None in tests).
+    listed = runner.invoke(cli, ["rollback", "zala", "--list"])
+    assert listed.exit_code == 0
+    assert "v2" in listed.output
+    assert "v1" in listed.output
+    assert "active" in listed.output
+    assert "retained" in listed.output
+
+    # --list on unknown dataset exits 0 with a clear message.
+    empty_list = runner.invoke(cli, ["rollback", "unknown_dataset", "--list"])
+    assert empty_list.exit_code == 0
+    assert "No eligible indices found" in empty_list.output
+
+    # Rollback via CLI swaps alias, prints reminder warning, and exits 0.
+    swapped = runner.invoke(cli, ["rollback", "zala"])
+    assert swapped.exit_code == 0
+    assert "Rolled back dataset 'zala' to version 'v1'" in swapped.output
+    assert "YENTE_AUTO_REINDEX" in swapped.output
+
+    # Already-active version exits 0 as a no-op.
+    noop = runner.invoke(cli, ["rollback", "zala", "--version", "v1"])
+    assert noop.exit_code == 0
+    assert "already active" in noop.output
+
+    # Missing target version exits 1 with an error message.
+    missing = runner.invoke(cli, ["rollback", "zala", "--version", "nonexistent"])
+    assert missing.exit_code == 1
+    assert "Error:" in missing.output
+
+    # Refresh audit log index so newly written rollback entry is immediately searchable.
+    async def _refresh_audit() -> None:
+        from yente.provider import with_provider
+
+        async with with_provider() as provider:
+            await provider.refresh(get_audit_log_index_name())
+
+    asyncio.run(_refresh_audit())
+
+    # Verify audit-log CLI renders INDEX_ALIAS_ROLLBACK in both rich and csv formats.
+    audit_csv = runner.invoke(cli, ["audit-log", "--output-format", "csv"])
+    assert audit_csv.exit_code == 0
+    assert "INDEX_ALIAS_ROLLBACK" in audit_csv.output
+
+    audit_rich = runner.invoke(
+        cli, ["audit-log", "--output-format", "rich"], env={"COLUMNS": "200"}
+    )
+    assert audit_rich.exit_code == 0
+    assert "INDEX_ALIAS_ROLLBACK" in audit_rich.output
+
+    # Verify alias indeed points to v1.
+    assert alias in swapped.output

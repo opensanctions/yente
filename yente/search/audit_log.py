@@ -35,6 +35,7 @@ class AuditLogEventType(StrEnum):
     # INDEX_ALIAS_ROLLOVER_COMPLETE is written when the index alias is rolled over
     # and is only for information purposes, it's not used for the locking mechanism.
     INDEX_ALIAS_ROLLOVER_COMPLETE = "index_alias_rollover_complete"
+    INDEX_ALIAS_ROLLBACK = "index_alias_rollback"
 
 
 async def ensure_audit_log_index(provider: SearchProvider) -> None:
