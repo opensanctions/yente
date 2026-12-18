@@ -1,9 +1,12 @@
-from datetime import datetime
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
 from tests.conftest import (
+    PARTEISPENDEN_MANIFEST,
     ZALA_MANIFEST,
     build_index_alias_name_for_fixture,
     metric_reader,
@@ -14,9 +17,14 @@ from yente.data import get_catalog
 from yente.data.manifest import Manifest
 from yente.data.metrics import update_dataset_version_metric
 from yente.provider import SearchProvider
-from yente.search.indexer import update_index
+from yente.search.indexer import (
+    META_INDEXED_AT,
+    META_INDEXED_VERSION,
+    delete_old_indices,
+    update_index,
+)
 from yente.search.mapping import INDEX_SETTINGS, make_entity_mapping
-from yente.search.versions import build_index_name
+from yente.search.versions import build_index_name, parse_index_name
 
 INITIAL_LAST_EXPORT_ISO = "2026-05-15T12:34:56+00:00"
 UPDATED_LAST_EXPORT_ISO = "2026-06-10T08:00:00+00:00"
@@ -127,3 +135,263 @@ async def test_update_dataset_version_metric_missing_metadata(
         assert "dataset-with-no-meta" not in values
     finally:
         await search_provider.delete_index(temp_index)
+
+
+def _manifest_for_version(
+    base_manifest: Manifest,
+    version: str,
+    *,
+    last_export_iso: str | None = None,
+    load: bool = True,
+) -> Manifest:
+    data = base_manifest.model_dump(mode="json")
+    data["datasets"][0]["version"] = version
+    data["datasets"][0]["load"] = load
+    if last_export_iso is not None:
+        data["datasets"][0]["last_export"] = last_export_iso
+    return Manifest.model_validate(data)
+
+
+def _multi_dataset_manifest(zala_version: str, partei_version: str) -> Manifest:
+    zala_ds = ZALA_MANIFEST.model_dump(mode="json")["datasets"][0]
+    zala_ds["version"] = zala_version
+    partei_ds = PARTEISPENDEN_MANIFEST.model_dump(mode="json")["datasets"][0]
+    partei_ds["version"] = partei_version
+    return Manifest.model_validate({"datasets": [zala_ds, partei_ds]})
+
+
+def _isolated_entity_alias(monkeypatch: pytest.MonkeyPatch, name: str) -> str:
+    alias = build_index_alias_name_for_fixture(f"{name}-{uuid4().hex[:8]}")
+    monkeypatch.setattr(settings, "ENTITY_INDEX", alias)
+    return alias
+
+
+async def _list_entity_indices(provider: SearchProvider, alias: str) -> set[str]:
+    return {
+        index
+        for index in await provider.get_all_indices()
+        if index.startswith(f"{alias}-")
+    }
+
+
+def test_retain_old_indices_default_and_validation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("YENTE_RETAIN_OLD_INDICES", raising=False)
+    assert settings.parse_non_negative_int("YENTE_RETAIN_OLD_INDICES", 0) == 0
+
+    monkeypatch.setenv("YENTE_RETAIN_OLD_INDICES", "0")
+    assert settings.parse_non_negative_int("YENTE_RETAIN_OLD_INDICES", 0) == 0
+
+    monkeypatch.setenv("YENTE_RETAIN_OLD_INDICES", "2")
+    assert settings.parse_non_negative_int("YENTE_RETAIN_OLD_INDICES", 0) == 2
+
+    for invalid in ("-1", "abc", "1.5"):
+        monkeypatch.setenv("YENTE_RETAIN_OLD_INDICES", invalid)
+        with pytest.raises(ValueError, match="YENTE_RETAIN_OLD_INDICES"):
+            settings.parse_non_negative_int("YENTE_RETAIN_OLD_INDICES", 0)
+
+
+@pytest.mark.asyncio
+async def test_index_entities_writes_completion_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    _isolated_entity_alias(monkeypatch, "completion-meta")
+    manifest = _manifest_for_version(
+        ZALA_MANIFEST, "2026.05.15_v1", last_export_iso=INITIAL_LAST_EXPORT_ISO
+    )
+    async with patch_yente_catalog(manifest):
+        await update_index()
+        index = build_index_name("zala", "2026.05.15_v1")
+        metadata = await search_provider.get_index_metadata(index)
+        assert metadata.get("last_export") == INITIAL_LAST_EXPORT_ISO
+        assert (
+            metadata.get(META_INDEXED_VERSION)
+            == parse_index_name(index).dataset_version
+        )
+        indexed_at = metadata.get(META_INDEXED_AT)
+        assert isinstance(indexed_at, str)
+        parsed = datetime.fromisoformat(indexed_at)
+        assert parsed.tzinfo is not None
+
+
+@pytest.mark.asyncio
+async def test_first_rollover_backfills_pre_upgrade_active_index_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "backfill-pre-upgrade")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    manifest_v1 = _manifest_for_version(
+        ZALA_MANIFEST, "v1", last_export_iso=INITIAL_LAST_EXPORT_ISO
+    )
+    async with patch_yente_catalog(manifest_v1):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    # Simulate a pre-upgrade active index that only had last_export in _meta.
+    await search_provider.set_index_metadata(
+        index_v1, {"last_export": INITIAL_LAST_EXPORT_ISO}
+    )
+
+    manifest_v2 = _manifest_for_version(
+        ZALA_MANIFEST, "v2", last_export_iso=UPDATED_LAST_EXPORT_ISO
+    )
+    async with patch_yente_catalog(manifest_v2):
+        await update_index()
+
+    index_v2 = build_index_name("zala", "v2")
+    assert await _list_entity_indices(search_provider, alias) == {index_v1, index_v2}
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v2}
+
+    meta_v1 = await search_provider.get_index_metadata(index_v1)
+    meta_v2 = await search_provider.get_index_metadata(index_v2)
+    assert meta_v1.get("last_export") == INITIAL_LAST_EXPORT_ISO
+    assert meta_v1.get(META_INDEXED_VERSION) == "v1"
+    assert datetime.fromisoformat(meta_v1[META_INDEXED_AT]) < datetime.fromisoformat(
+        meta_v2[META_INDEXED_AT]
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_old_indices_default_zero_deletes_all_unaliased(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "retain-zero")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 0)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index()
+
+    index_v2 = build_index_name("zala", "v2")
+    assert await _list_entity_indices(search_provider, alias) == {index_v2}
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v2}
+
+
+@pytest.mark.asyncio
+async def test_delete_old_indices_retains_top_n_per_dataset_ordered_by_indexed_at(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "retain-per-dataset")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    async with patch_yente_catalog(_multi_dataset_manifest("v2", "p1")):
+        await update_index()
+    # Force-index v10 because DatasetUpdater compares versions lexicographically ("v10" < "v2").
+    async with patch_yente_catalog(_multi_dataset_manifest("v10", "p2")):
+        await update_index(force=True)
+    async with patch_yente_catalog(_multi_dataset_manifest("v3", "p3")):
+        await update_index()
+
+    zala_v10 = build_index_name("zala", "v10")
+    zala_v3 = build_index_name("zala", "v3")
+    partei_p2 = build_index_name("parteispenden", "p2")
+    partei_p3 = build_index_name("parteispenden", "p3")
+
+    # Even though "v2" > "v10" lexicographically, v10 has a newer indexed_at than v2.
+    assert await _list_entity_indices(search_provider, alias) == {
+        zala_v10,
+        zala_v3,
+        partei_p2,
+        partei_p3,
+    }
+    assert set(await search_provider.get_alias_indices(alias)) == {zala_v3, partei_p3}
+
+
+@pytest.mark.asyncio
+async def test_delete_old_indices_deletes_invalid_non_scope_incompatible_and_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "retain-eligibility")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 2)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    index_v2 = build_index_name("zala", "v2")
+
+    invalid_index = f"{alias}-notvalidname"
+    removed_dataset_index = build_index_name("removed_ds", "v1")
+    incompatible_index = f"{alias}-zala-000a000000-v9"
+    missing_meta_index = build_index_name("zala", "v3")
+    crashed_clone_index = build_index_name("zala", "v4")
+
+    for bad_index in (
+        invalid_index,
+        removed_dataset_index,
+        incompatible_index,
+        missing_meta_index,
+        crashed_clone_index,
+    ):
+        await search_provider.create_index(
+            bad_index, mappings=make_entity_mapping(), settings=INDEX_SETTINGS
+        )
+
+    # Simulate an incompatible index that had complete metadata for its own version.
+    await search_provider.set_index_metadata(
+        incompatible_index,
+        {
+            META_INDEXED_VERSION: "v9",
+            META_INDEXED_AT: datetime.now(UTC).isoformat(),
+        },
+    )
+    # Simulate a crashed clone carrying the parent's indexed_version ("v2" != "v4").
+    await search_provider.set_index_metadata(
+        crashed_clone_index,
+        {
+            META_INDEXED_VERSION: "v2",
+            META_INDEXED_AT: datetime.now(UTC).isoformat(),
+        },
+    )
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        catalog = await get_catalog()
+        await delete_old_indices(search_provider, catalog)
+
+    # All invalid/non-scope/incompatible/incomplete indices are deleted; v1 is still kept.
+    assert await _list_entity_indices(search_provider, alias) == {index_v1, index_v2}
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v2}
+
+
+@pytest.mark.asyncio
+async def test_delete_old_indices_waits_grace_period_when_not_testing(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "grace-period")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index()
+
+    extra_old = build_index_name("zala", "v0")
+    await search_provider.create_index(
+        extra_old, mappings=make_entity_mapping(), settings=INDEX_SETTINGS
+    )
+    await search_provider.set_index_metadata(
+        extra_old,
+        {
+            META_INDEXED_VERSION: "v0",
+            META_INDEXED_AT: "2020-01-01T00:00:00+00:00",
+        },
+    )
+
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr(settings, "TESTING", False)
+    with patch("yente.search.indexer.asyncio.sleep", sleep_mock):
+        async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+            catalog = await get_catalog()
+            await delete_old_indices(search_provider, catalog)
+
+    sleep_mock.assert_awaited_once_with(10)
+    assert extra_old not in await _list_entity_indices(search_provider, alias)

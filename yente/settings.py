@@ -25,6 +25,21 @@ def random_cron() -> str:
     return f"{random_minute} * * * *"
 
 
+def parse_non_negative_int(name: str, default: int) -> int:
+    raw = env_opt(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip(), 10)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} must be a non-negative integer, got: {raw!r}"
+        ) from exc
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got: {raw!r}")
+    return value
+
+
 VERSION = "5.6.0"
 AUTHOR = "OpenSanctions"
 HOME_PAGE = "https://www.opensanctions.org/"
@@ -219,6 +234,8 @@ ENTITY_INDEX = f"{INDEX_NAME}-entities"
 INDEX_VERSION = "021"
 # Bump this evn var when you want to trigger a full reindex.
 INDEX_REBUILD_ID = env_str("YENTE_INDEX_REBUILD_ID", "a")
+# Number of completed previous indices to retain per active dataset for fast rollback.
+RETAIN_OLD_INDICES = parse_non_negative_int("YENTE_RETAIN_OLD_INDICES", 0)
 
 # Version string that gets appended to the audit log index name.
 # Bump when you change the mapping and want to force a new audit log index to be created.

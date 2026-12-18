@@ -1,6 +1,9 @@
 import asyncio
 import threading
+from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from followthemoney import registry
@@ -53,6 +56,95 @@ from yente.search.versions import (
 
 log = get_logger(__name__)
 lock = threading.Lock()
+
+META_INDEXED_VERSION = "indexed_version"
+META_INDEXED_AT = "indexed_at"
+INDEX_DELETE_GRACE_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class RetainedIndex:
+    index: str
+    info: IndexInfo
+    indexed_at: str
+    is_active: bool
+
+
+def is_complete_index(index_info: IndexInfo, metadata: dict[str, Any]) -> bool:
+    return metadata.get(META_INDEXED_VERSION) == index_info.dataset_version
+
+
+def _parse_indexed_at(indexed_at: str | None) -> tuple[int, datetime]:
+    if not indexed_at:
+        return (0, datetime.min.replace(tzinfo=UTC))
+    try:
+        parsed = datetime.fromisoformat(indexed_at)
+    except ValueError:
+        return (0, datetime.min.replace(tzinfo=UTC))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return (1, parsed)
+
+
+def retained_index_sort_key(entry: RetainedIndex) -> tuple[int, datetime, str]:
+    has_timestamp, parsed_at = _parse_indexed_at(entry.indexed_at)
+    return (has_timestamp, parsed_at, entry.info.dataset_version)
+
+
+async def backfill_active_index_metadata(
+    provider: SearchProvider,
+    alias: str,
+    dataset_name: str,
+    system_version: str,
+    fallback_indexed_at: str,
+    exclude_index: str,
+) -> None:
+    """Stamp completion metadata on pre-upgrade active indices before rollover."""
+    for aliased_index in await provider.get_alias_indices(alias):
+        if aliased_index == exclude_index:
+            continue
+        try:
+            index_info = parse_index_name(aliased_index)
+        except ValueError:
+            continue
+        if (
+            index_info.dataset_name != dataset_name
+            or index_info.system_version != system_version
+        ):
+            continue
+        existing_meta = await provider.get_index_metadata(aliased_index)
+        if is_complete_index(index_info, existing_meta):
+            continue
+        updated_meta = dict(existing_meta)
+        updated_meta[META_INDEXED_VERSION] = index_info.dataset_version
+        if not updated_meta.get(META_INDEXED_AT):
+            updated_meta[META_INDEXED_AT] = fallback_indexed_at
+        await provider.set_index_metadata(aliased_index, updated_meta)
+
+
+async def delete_indices_with_grace_period(
+    provider: SearchProvider,
+    to_delete: dict[str, tuple[str, IndexInfo | None]],
+) -> None:
+    if not to_delete:
+        return
+    if not settings.TESTING:
+        # An in-flight search resolves the alias once and then reads the index
+        # in its fetch phase. Deleting the index before that phase ends fails
+        # the search with a missing search context. Waiting before the delete
+        # gives in-flight searches time to complete.
+        await asyncio.sleep(INDEX_DELETE_GRACE_SECONDS)
+    for index, (message, info) in to_delete.items():
+        log.info(message, index=index)
+        await audit_log.log_audit_message(
+            provider,
+            AuditLogEventType.CLEANUP_INDEX_DELETED,
+            index=index,
+            dataset=info.dataset_name if info else None,
+            dataset_version=info.dataset_version if info else None,
+            message=message,
+        )
+        await provider.delete_index(index)
 
 
 def build_entity_action(
@@ -288,18 +380,33 @@ async def index_entities(
     # Dates in ES documents would normally be stored as timestamps, but index
     # metadata is just an opaque blob — ES doesn't parse or process it. For
     # consistency we store values here exactly as we got them from the catalog.
-    index_metadata: dict[str, Any] = {}
+    next_info = parse_index_name(next_index)
+    backfill_dt = datetime.now(UTC)
+    await backfill_active_index_metadata(
+        provider,
+        alias=alias,
+        dataset_name=dataset.name,
+        system_version=next_info.system_version,
+        fallback_indexed_at=backfill_dt.isoformat(),
+        exclude_index=next_index,
+    )
+    next_indexed_at = max(
+        datetime.now(UTC), backfill_dt + timedelta(microseconds=1)
+    ).isoformat()
+    index_metadata: dict[str, Any] = {
+        META_INDEXED_VERSION: next_info.dataset_version,
+        META_INDEXED_AT: next_indexed_at,
+    }
     if dataset.model.last_export is not None:
         index_metadata["last_export"] = dataset.model.last_export.isoformat()
     await provider.set_index_metadata(next_index, index_metadata)
 
     await provider.refresh(index=next_index)
     dataset_prefix = build_index_name_prefix(dataset.name)
-    # FIXME: we're not actually deleting old indexes here any more!
     await provider.rollover_index(
         alias,
         next_index,
-        prefix=dataset_prefix,
+        prefix=f"{dataset_prefix}-",
     )
     await audit_log.log_audit_message(
         provider,
@@ -317,9 +424,13 @@ async def index_entities(
 
 
 async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None:
-    aliased = await provider.get_alias_indices(settings.ENTITY_INDEX)
+    aliased = set(await provider.get_alias_indices(settings.ENTITY_INDEX))
+    current_system_version = get_system_version()
+    retain_limit = settings.RETAIN_OLD_INDICES
     # Maps each index to delete to the reason and, if the name parses, its info.
     to_delete: dict[str, tuple[str, IndexInfo | None]] = {}
+    eligible_by_dataset: dict[str, list[RetainedIndex]] = defaultdict(list)
+
     for index in await provider.get_all_indices():
         if not index.startswith(settings.ENTITY_INDEX):
             continue
@@ -336,31 +447,54 @@ async def delete_old_indices(provider: SearchProvider, catalog: Catalog) -> None
             continue
 
         dataset = catalog.get(index_info.dataset_name)
-        if index not in aliased:
-            to_delete[index] = (f"Deleting orphaned index {index}", index_info)
-        elif dataset is None or not dataset.model.load:
-            message = f"Deleting index {index} due to non-scope dataset"
+        is_loadable = dataset is not None and dataset.model.load
+        if not is_loadable:
+            if index in aliased:
+                message = f"Deleting index {index} due to non-scope dataset"
+            else:
+                message = f"Deleting orphaned index {index} for non-scope dataset"
             to_delete[index] = (message, index_info)
+            continue
 
-    if not to_delete:
-        return
-    if not settings.TESTING:
-        # An in-flight search resolves the alias once and then reads the index
-        # in its fetch phase. Deleting the index before that phase ends fails
-        # the search with a missing search context. Waiting before the delete
-        # gives in-flight searches time to complete.
-        await asyncio.sleep(10)
-    for index, (message, info) in to_delete.items():
-        log.info(message, index=index)
-        await audit_log.log_audit_message(
-            provider,
-            AuditLogEventType.CLEANUP_INDEX_DELETED,
-            index=index,
-            dataset=info.dataset_name if info else None,
-            dataset_version=info.dataset_version if info else None,
-            message=message,
+        if index in aliased:
+            continue
+
+        if retain_limit == 0:
+            to_delete[index] = (f"Deleting orphaned index {index}", index_info)
+            continue
+
+        if index_info.system_version != current_system_version:
+            message = (
+                f"Deleting incompatible index {index} "
+                f"(system version {index_info.system_version})"
+            )
+            to_delete[index] = (message, index_info)
+            continue
+
+        metadata = await provider.get_index_metadata(index)
+        if not is_complete_index(index_info, metadata):
+            to_delete[index] = (f"Deleting incomplete index {index}", index_info)
+            continue
+
+        eligible_by_dataset[index_info.dataset_name].append(
+            RetainedIndex(
+                index=index,
+                info=index_info,
+                indexed_at=str(metadata.get(META_INDEXED_AT) or ""),
+                is_active=False,
+            )
         )
-        await provider.delete_index(index)
+
+    for candidates in eligible_by_dataset.values():
+        candidates.sort(key=retained_index_sort_key, reverse=True)
+        for excess in candidates[retain_limit:]:
+            message = (
+                f"Deleting old index {excess.index} "
+                f"exceeding retention limit ({retain_limit})"
+            )
+            to_delete[excess.index] = (message, excess.info)
+
+    await delete_indices_with_grace_period(provider, to_delete)
 
 
 async def update_index(force: bool = False) -> None:
