@@ -147,6 +147,81 @@ async def delete_indices_with_grace_period(
         await provider.delete_index(index)
 
 
+async def prune_dataset_indices_before_build(
+    provider: SearchProvider,
+    dataset_name: str,
+    next_index: str,
+) -> None:
+    """Delete any stale unaliased target index and trim retained indices for
+    `dataset_name` to `RETAIN_OLD_INDICES - 1` so peak disk stays at `N + 1`."""
+    aliased = set(await provider.get_alias_indices(settings.ENTITY_INDEX))
+    if next_index in aliased:
+        return
+
+    current_system_version = get_system_version()
+    retain_limit = settings.RETAIN_OLD_INDICES
+    retain_before_build = max(0, retain_limit - 1)
+    to_delete: dict[str, tuple[str, IndexInfo | None]] = {}
+    eligible: list[RetainedIndex] = []
+
+    for index in await provider.get_all_indices():
+        if not index.startswith(settings.ENTITY_INDEX):
+            continue
+        if index in [get_audit_log_index_name(), get_lock_index_name()]:
+            continue
+        if index in aliased:
+            continue
+
+        try:
+            index_info = parse_index_name(index)
+        except ValueError:
+            continue
+
+        if index_info.dataset_name != dataset_name:
+            continue
+
+        if index == next_index:
+            message = f"Deleting existing unaliased target index {index} before rebuild"
+            to_delete[index] = (message, index_info)
+            continue
+
+        if retain_limit == 0:
+            continue
+
+        if index_info.system_version != current_system_version:
+            message = (
+                f"Deleting incompatible index {index} "
+                f"(system version {index_info.system_version})"
+            )
+            to_delete[index] = (message, index_info)
+            continue
+
+        metadata = await provider.get_index_metadata(index)
+        if not is_complete_index(index_info, metadata):
+            to_delete[index] = (f"Deleting incomplete index {index}", index_info)
+            continue
+
+        eligible.append(
+            RetainedIndex(
+                index=index,
+                info=index_info,
+                indexed_at=str(metadata.get(META_INDEXED_AT) or ""),
+                is_active=False,
+            )
+        )
+
+    if retain_limit > 0:
+        eligible.sort(key=retained_index_sort_key, reverse=True)
+        for excess in eligible[retain_before_build:]:
+            message = (
+                f"Deleting old index {excess.index} before build "
+                f"to stay within retention limit ({retain_limit})"
+            )
+            to_delete[excess.index] = (message, excess.info)
+
+    await delete_indices_with_grace_period(provider, to_delete)
+
+
 def build_entity_action(
     index: str,
     op_code: str,
@@ -290,6 +365,8 @@ async def index_entities(
     if not force and await provider.exists_index_alias(alias, next_index):
         log.info("Index is up to date.", index=next_index)
         return
+
+    await prune_dataset_indices_before_build(provider, dataset.name, next_index)
 
     is_partial_reindex = updater.is_incremental and not force
 

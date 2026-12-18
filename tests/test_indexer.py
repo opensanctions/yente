@@ -395,3 +395,138 @@ async def test_delete_old_indices_waits_grace_period_when_not_testing(
 
     sleep_mock.assert_awaited_once_with(10)
     assert extra_old not in await _list_entity_indices(search_provider, alias)
+
+
+@pytest.mark.asyncio
+async def test_reindex_deletes_stale_unaliased_target_index_before_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "rebuild-stale-target")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    index_v2 = build_index_name("zala", "v2")
+
+    # Inject a sentinel document into v2, then simulate a rollback back to v1.
+    await search_provider.bulk_index(
+        [
+            {
+                "_index": index_v2,
+                "_id": "stale-sentinel-doc",
+                "_source": {"entity_id": "stale-sentinel-doc"},
+            }
+        ]
+    )
+    await search_provider.refresh(index_v2)
+    assert (
+        await search_provider.get_document(index_v2, "stale-sentinel-doc") is not None
+    )
+
+    await search_provider.rollover_index(alias, index_v1, prefix=f"{alias}-zala-")
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v1}
+
+    # Reindexing v2 must delete the unaliased v2 first so stale docs do not survive.
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr(settings, "TESTING", False)
+    with patch("yente.search.indexer.asyncio.sleep", sleep_mock):
+        async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+            await update_index()
+
+    sleep_mock.assert_awaited_once_with(10)
+    assert set(await search_provider.get_alias_indices(alias)) == {index_v2}
+    assert await search_provider.get_document(index_v2, "stale-sentinel-doc") is None
+
+
+@pytest.mark.asyncio
+async def test_pre_build_pruning_keeps_peak_indices_within_n_plus_1(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "pre-build-peak")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 2)
+
+    async with patch_yente_catalog(_multi_dataset_manifest("v1", "p1")):
+        await update_index()
+    async with patch_yente_catalog(_multi_dataset_manifest("v2", "p2")):
+        await update_index()
+    async with patch_yente_catalog(_multi_dataset_manifest("v3", "p2")):
+        await update_index()
+
+    zala_v1 = build_index_name("zala", "v1")
+    zala_v2 = build_index_name("zala", "v2")
+    zala_v3 = build_index_name("zala", "v3")
+    zala_v4 = build_index_name("zala", "v4")
+    partei_p1 = build_index_name("parteispenden", "p1")
+    partei_p2 = build_index_name("parteispenden", "p2")
+
+    # At rest with N=2: zala has v3 (active) + v2, v1 (retained); partei has p2 + p1.
+    assert await _list_entity_indices(search_provider, alias) == {
+        zala_v1,
+        zala_v2,
+        zala_v3,
+        partei_p1,
+        partei_p2,
+    }
+
+    # Spy on create_index so we observe the cluster state right when v4 is allocated.
+    observed_zala_before_v4: list[set[str]] = []
+    original_create_index = search_provider.create_index
+
+    async def spy_create_index(index: str, *args, **kwargs):
+        if index == zala_v4:
+            all_indices = await _list_entity_indices(search_provider, alias)
+            observed_zala_before_v4.append(
+                {idx for idx in all_indices if f"{alias}-zala-" in idx}
+            )
+        return await original_create_index(index, *args, **kwargs)
+
+    # Update only zala to v4; parteispenden stays at p2 and must keep p1 intact.
+    with patch.object(
+        type(search_provider), "create_index", side_effect=spy_create_index
+    ):
+        async with patch_yente_catalog(_multi_dataset_manifest("v4", "p2")):
+            await update_index()
+
+    # Right before v4 was created, zala_v1 had already been pruned (only v2 + v3 existed).
+    assert observed_zala_before_v4 == [{zala_v2, zala_v3}]
+    assert await _list_entity_indices(search_provider, alias) == {
+        zala_v2,
+        zala_v3,
+        zala_v4,
+        partei_p1,
+        partei_p2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_no_pre_build_pruning_on_noop_or_in_place_force_reindex(
+    monkeypatch: pytest.MonkeyPatch,
+    search_provider: SearchProvider,
+):
+    alias = _isolated_entity_alias(monkeypatch, "no-prune-noop-force")
+    monkeypatch.setattr(settings, "RETAIN_OLD_INDICES", 1)
+
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v1")):
+        await update_index()
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index()
+
+    index_v1 = build_index_name("zala", "v1")
+    index_v2 = build_index_name("zala", "v2")
+    assert await _list_entity_indices(search_provider, alias) == {index_v1, index_v2}
+
+    # No-op reindex (same version, force=False) must keep v1 retained.
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index(force=False)
+    assert await _list_entity_indices(search_provider, alias) == {index_v1, index_v2}
+
+    # In-place forced reindex of already-active v2 must also keep v1 retained.
+    async with patch_yente_catalog(_manifest_for_version(ZALA_MANIFEST, "v2")):
+        await update_index(force=True)
+    assert await _list_entity_indices(search_provider, alias) == {index_v1, index_v2}
