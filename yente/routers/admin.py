@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from normality import squash_spaces
 
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.common import (
     Algorithm,
     AlgorithmResponse,
@@ -147,7 +147,7 @@ async def catalog(
     The manifest is the configuration file of the yente service. It specifies what
     data sources are included, and how often they should be loaded.
     """
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     await sync_dataset_versions(provider, catalog)
     etag = catalog_etag(catalog)
     headers = {"ETag": etag, "Cache-Control": "public, max-age=300"}

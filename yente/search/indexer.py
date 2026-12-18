@@ -8,7 +8,7 @@ from followthemoney.exc import FollowTheMoneyException
 from followthemoney.names import entity_names
 
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.dataset import Dataset
 from yente.data.entity import Entity
 from yente.data.manifest import Catalog
@@ -22,10 +22,12 @@ from yente.data.util import (
     expand_dates,
     index_symbols,
 )
+from yente.exc import YenteConfigError
 from yente.logs import get_logger
 from yente.provider import SearchProvider, with_provider
 from yente.search import audit_log
 from yente.search.audit_log import AuditLogEventType, get_audit_log_index_name
+from yente.search.indexed_catalog import check_indexed_scopes
 from yente.search.lock import (
     LockSession,
     acquire_lock,
@@ -43,6 +45,7 @@ from yente.search.mapping import (
     NAME_VARIANTS_FIELD,
     make_entity_mapping,
 )
+from yente.search.scope_snapshot import ScopeSnapshot
 from yente.search.versions import (
     IndexInfo,
     build_index_name,
@@ -291,6 +294,10 @@ async def index_entities(
     index_metadata: dict[str, Any] = {}
     if dataset.model.last_export is not None:
         index_metadata["last_export"] = dataset.model.last_export.isoformat()
+    # Written before the index joins the alias, so that every index a search
+    # can reach has its snapshot.
+    snapshot = ScopeSnapshot.from_dataset(next_index, dataset)
+    index_metadata.update(snapshot.to_metadata())
     await provider.set_index_metadata(next_index, index_metadata)
 
     await provider.refresh(index=next_index)
@@ -367,13 +374,20 @@ async def update_index(force: bool = False) -> None:
     """Reindex all datasets if there is a new version of their data contenst available,
     or create an initial version of the index from scratch."""
     async with with_provider() as provider:
-        catalog = await get_catalog()
+        catalog = await get_available_catalog()
         log.info("Index update check")
         lock_session = await acquire_lock(provider)
         if not lock_session:
             log.warning("Failed to acquire lock, skipping index update")
             return
         try:
+            # Checked again under the lock: another instance may have indexed
+            # a dataset in another scope since the catalog was refreshed.
+            try:
+                await check_indexed_scopes(provider, catalog)
+            except YenteConfigError:
+                log.exception("Invalid manifest, skipping index update")
+                return
             for dataset in catalog.datasets:
                 with lock:
                     await index_entities(

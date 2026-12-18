@@ -15,8 +15,14 @@ class SearchProvider:
         """
         raise NotImplementedError
 
-    async def get_index_metadata(self, index: str) -> dict[str, Any]:
-        """Return the index-level metadata dict, or an empty dict if none is set."""
+    async def get_index_metadata(self, index: str, key: str) -> dict[str, Any]:
+        """The value of `key` in the index-level metadata of each index that
+        `index` names, by index name. `index` can be an index, an alias or a
+        comma-separated list of them. Indexes without the key, and missing
+        indexes, are left out.
+
+        Only `key` is fetched, since other keys can be large.
+        """
         raise NotImplementedError
 
     async def refresh(self, index: str) -> None:

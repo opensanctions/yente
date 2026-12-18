@@ -86,9 +86,13 @@ class Manifest(BaseModel):
 class Catalog(DataCatalog[Dataset]):
     """A collection of datasets, loaded from a manifest."""
 
+    # The manifest the catalog was loaded from, if any.
+    manifest: Manifest | None = None
+
     @classmethod
     async def load(cls, manifest: Manifest) -> "Catalog":
         catalog = cls(Dataset, {})
+        catalog.manifest = manifest
 
         # Populate the internal catalog from all datasets/catalogs specified in the manifest.
         for dataset_spec in await manifest.fetch_datasets():
@@ -97,4 +101,31 @@ class Catalog(DataCatalog[Dataset]):
                 raise YenteConfigError(f"Duplicate dataset name: {dataset_name!r}")
             catalog.make_dataset(dataset_spec)
 
+        check_scopes_disjoint(catalog)
         return catalog
+
+
+def loaded_scopes(catalog: Catalog) -> list[Dataset]:
+    """The datasets indexed as scopes. A loaded scope has entities to index: a
+    dataset with `load` set but nowhere to load its entities from isn't
+    indexed."""
+    return [
+        ds
+        for ds in catalog.datasets
+        if ds.model.load and ds.model.entities_url is not None
+    ]
+
+
+def check_scopes_disjoint(catalog: Catalog) -> None:
+    """Reject a catalog that would index a dataset in more than one scope, so
+    that the index serving a dataset is never ambiguous. A dataset under two
+    collections within one scope is indexed once."""
+    scope_of: dict[str, str] = {}
+    for scope in loaded_scopes(catalog):
+        for dataset in scope.datasets:
+            other = scope_of.setdefault(dataset.name, scope.name)
+            if other != scope.name:
+                raise YenteConfigError(
+                    f"Dataset {dataset.name!r} would be indexed in more than "
+                    f"one scope: {other!r} and {scope.name!r}"
+                )

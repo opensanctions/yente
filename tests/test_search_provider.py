@@ -181,23 +181,43 @@ async def test_index_metadata_roundtrip(search_provider: SearchProvider):
     )
     try:
         # Fresh index has no metadata
-        assert await search_provider.get_index_metadata(temp_index) == {}
+        assert await search_provider.get_index_metadata(temp_index, "a") == {}
 
-        # Round-trip a multi-key metadata dict
-        meta_v1 = {"last_export": "2026-06-01T12:00:00", "other": "x"}
+        meta_v1 = {"a": "2026-06-01T12:00:00", "b": {"nested": ["x"]}}
         await search_provider.set_index_metadata(temp_index, meta_v1)
-        assert await search_provider.get_index_metadata(temp_index) == meta_v1
+        assert await search_provider.get_index_metadata(temp_index, "a") == {
+            temp_index: "2026-06-01T12:00:00"
+        }
+        assert await search_provider.get_index_metadata(temp_index, "b") == {
+            temp_index: {"nested": ["x"]}
+        }
 
         # Replace-not-merge: setting a smaller dict drops keys not in it
-        meta_v2 = {"last_export": "2026-06-02T12:00:00"}
-        await search_provider.set_index_metadata(temp_index, meta_v2)
-        assert await search_provider.get_index_metadata(temp_index) == meta_v2
-
-        # Clearing
-        await search_provider.set_index_metadata(temp_index, {})
-        assert await search_provider.get_index_metadata(temp_index) == {}
+        await search_provider.set_index_metadata(temp_index, {"a": "v2"})
+        assert await search_provider.get_index_metadata(temp_index, "a") == {
+            temp_index: "v2"
+        }
+        assert await search_provider.get_index_metadata(temp_index, "b") == {}
     finally:
         await search_provider.delete_index(temp_index)
+
+
+@pytest.mark.asyncio
+async def test_index_metadata_of_several_indices(search_provider: SearchProvider):
+    first = settings.ENTITY_INDEX + "-meta-first"
+    second = settings.ENTITY_INDEX + "-meta-second"
+    missing = settings.ENTITY_INDEX + "-meta-missing"
+    for index in (first, second):
+        await search_provider.create_index(
+            index, mappings=TEST_MAPPINGS, settings=TEST_SETTINGS
+        )
+    try:
+        await search_provider.set_index_metadata(first, {"a": 1})
+        names = f"{first},{second},{missing}"
+        assert await search_provider.get_index_metadata(names, "a") == {first: 1}
+    finally:
+        for index in (first, second):
+            await search_provider.delete_index(index)
 
 
 @pytest.mark.asyncio
@@ -216,14 +236,12 @@ async def test_index_metadata_clone_inherits_then_overwrites(
         await search_provider.clone_index(source, target)
         try:
             # Pin the ES behavior we're relying on
-            assert await search_provider.get_index_metadata(target) == {
-                "last_export": "A"
-            }
+            meta = await search_provider.get_index_metadata(target, "last_export")
+            assert meta == {target: "A"}
             # And our overwrite works on the cloned index
             await search_provider.set_index_metadata(target, {"last_export": "B"})
-            assert await search_provider.get_index_metadata(target) == {
-                "last_export": "B"
-            }
+            meta = await search_provider.get_index_metadata(target, "last_export")
+            assert meta == {target: "B"}
         finally:
             await search_provider.delete_index(target)
     finally:

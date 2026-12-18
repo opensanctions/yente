@@ -9,7 +9,9 @@ The default configuration of `yente` will index and expose the datasets publishe
 
 Side note: A **dataset** in `yente` is a logical unit that contains a set of entities. However, some datasets are **dataset collections**, which group existing datasets into a combined scope, without containing original entities. For example, the dataset `us_ofac_sdn` (the US sanctions list) is included in the collections `sanctions` and `default`.
 
-Multiple catalog or dataset entries should not include the same datasets or entities with the same IDs. You can use the `namespace` flag in your manifest file to generate dataset-scoped entity IDs upon indexing. This ensures separation, but will negatively interfere with dataset deduplication.
+The scopes a manifest loads must not overlap: yente rejects a manifest in which a dataset would be indexed in more than one scope, e.g. one that loads both `default` and `sanctions`, or two collections that share a dataset. yente also rejects a manifest that would index a dataset in another scope than the one it's currently indexed in. To move from loading `sanctions` to loading `default`, first deploy a manifest without `sanctions` and wait for its index to be removed, then deploy one that loads `default`. Datasets of `sanctions` can't be queried in between. At startup, yente doesn't start with a rejected manifest. When the manifest is refreshed, yente keeps the previously loaded manifest and logs an error, and an index update with a rejected manifest is skipped.
+
+Multiple catalog or dataset entries should also not include entities with the same IDs. You can use the `namespace` flag in your manifest file to generate dataset-scoped entity IDs upon indexing. This ensures separation, but will negatively interfere with dataset deduplication.
 
 When overlapping collections or datasets are required, you can also deploy multiple instances with different `YENTE_INDEX_NAME` settings to distinguish their indexes in the same ElasticSearch backend.
 
@@ -78,6 +80,32 @@ datasets:
       # include OpenSanctions collections:
       - sanctions
 ```
+
+### Querying datasets
+
+`/v2/match` can query the datasets as they were when their index was built:
+
+* the scopes the manifest loads, like `sanctions` above, and the datasets they contain,
+* the datasets defined in the manifest's `datasets` section, like `offshoreleaks` and `blocklist` above,
+* collections defined in the manifest's `datasets` section, like `full` above.
+
+Other datasets in a catalog the manifest lists can't be queried, and a query for them gets a 422 response. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded.
+
+A query that needs a dataset the manifest loads but that hasn't been indexed yet gets a 503 response, and can be retried. That's the case for every dataset of a scope that has no index yet, for example right after yente is first started or a scope was added to the manifest, however the query selects it. A dataset added to a loaded scope since the scope's index was built only gets a 503 when the query names it: until the scope is indexed again, collections and tags select its datasets as they were indexed.
+
+A `/v2/match` response lists the data its results come from in `searched`: each loaded scope in whose index the query selected datasets, with the version it was indexed at, and each collection from the manifest's `datasets` section that the query names, with the version the manifest gives it, if any.
+
+`/v2/match` uses the dataset query in `YENTE_DEFAULT_DATASET` when a request doesn't give one. It defaults to `default`, so with a manifest like the one above, set it to a dataset that can be queried, like `full`. Otherwise, requests that don't give a dataset query fail.
+
+### Dataset versions
+
+yente re-indexes a dataset when its version is newer than the version in the index. The version is also part of the index name. When a dataset gives no `version`, yente generates one when it loads the manifest, as a timestamp like `20220419103000`, from the first of these that is available:
+
+1. the dataset's `last_export`,
+2. for a `path` or `file://` URL, the file's modification time,
+3. the time the yente process started.
+
+So a dataset fetched from a URL without a `version` or `last_export`, like Example A above, is re-indexed only when yente starts. Its version changes with every new process, even if the data hasn't changed. When `yente reindex` is run as a scheduled job, each run is a new process, so such a dataset is fully re-indexed on every run. Give such a dataset a `version` that changes with its data, or load it via a catalog that does.
 
 ### Learn more
 
