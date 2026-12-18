@@ -71,8 +71,8 @@ Feature: Reporting which data was searched
     Then the search is repeated with the rebuilt catalog
     And the response "searched" lists "sanctions" at version "20261217060000"
 
-  # See stale-catalog-detection.feature for why the indexed catalog can
-  # describe a removed index.
+  # See plans/adr/0002-detect-stale-indexed-catalog-from-search.md for why
+  # the indexed catalog can describe a removed index until it's next rebuilt.
   Scenario: The scope of an index removed since the catalog was built is still listed
     Given the indexed catalog still describes a removed index of "old_list"
     When I match with the dataset query "old_list"
