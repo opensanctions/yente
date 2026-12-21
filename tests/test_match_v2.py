@@ -207,15 +207,16 @@ def test_query_echo():
     }
     resp = post({"query": query})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["query"] == {
-        "schema": "Person",
-        "properties": {
-            "name": [NAME],
-            "country": ["ru"],
-            "birthDate": ["1970"],
-            "weight": ["70.5"],
-        },
+    echoed = resp.json()["query"]
+    assert echoed["schema"] == "Person"
+    assert echoed["properties"] == {
+        "name": [NAME],
+        "country": ["ru"],
+        "birthDate": ["1970"],
+        "weight": ["70.5"],
     }
+    assert isinstance(echoed["signature"], str)
+    assert len(echoed["signature"]) == 64
 
 
 def person(**properties: Any) -> dict[str, Any]:

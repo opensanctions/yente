@@ -19,11 +19,18 @@ class EntityMatchQuery(BaseModel):
     queries: dict[str, EntityExample]
 
 
+class EchoedEntityExample(EntityExample):
+    signature: str | None = Field(
+        None,
+        description="Stable hash signature of the submitted query entity.",
+    )
+
+
 class EntityMatches(BaseModel):
     status: int = Field(200, examples=[200])
     results: list[ScoredEntityResponse]
     total: TotalSpec
-    query: EntityExample
+    query: EchoedEntityExample
 
 
 class EntityMatchResponse(BaseModel):

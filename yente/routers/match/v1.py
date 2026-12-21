@@ -16,10 +16,13 @@ from yente.data.match_v1 import EntityMatches, EntityMatchQuery, EntityMatchResp
 from yente.logs import get_logger
 from yente.provider import SearchProvider
 from yente.routers.match import (
+    QueryHasher,
+    QueryHasherDep,
     build_match_query,
     candidate_count,
     echo_example,
     get_algorithm,
+    safe_query_signature,
     score_candidates,
 )
 from yente.routers.util import (
@@ -52,6 +55,7 @@ async def _match_one_query(
     limit: int,
     cutoff: float,
     threshold: float,
+    query_hasher: QueryHasher,
 ) -> tuple[str, EntityMatches]:
     """Run a single match query and return the results. This run as one big async process per query in the batch,
     and all queries are triggered simultaneously. Previous yente versions used to do all searches concurrently
@@ -94,7 +98,11 @@ async def _match_one_query(
         status=200,
         results=scored,
         total=TotalSpec(value=total, relation="eq"),
-        query=echo_example(example, entity),
+        query=echo_example(
+            example,
+            entity,
+            signature=safe_query_signature(query_hasher, example),
+        ),
     )
     return (name, matches)
 
@@ -113,6 +121,7 @@ async def match(
     response: Response,
     match: EntityMatchQuery,
     provider: ProviderDep,
+    query_hasher: QueryHasherDep,
     dataset: DatasetPath,
     limit: Annotated[
         int, Query(title="Number of results to return", le=settings.MAX_MATCHES)
@@ -244,6 +253,7 @@ async def match(
             limit,
             cutoff,
             threshold,
+            query_hasher=query_hasher,
         )
         tasks.append(coroutine)
     task_results = await asyncio.gather(*tasks)
