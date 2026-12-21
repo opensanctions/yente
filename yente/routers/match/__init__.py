@@ -1,12 +1,16 @@
-from collections.abc import Collection, Mapping, Sequence
+import hashlib
+import json
+from collections.abc import Callable, Collection, Mapping, Sequence
+from typing import Annotated
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from nomenklatura.matching.types import ScoringAlgorithm, ScoringConfig
 from opentelemetry.util.types import AttributeValue
 
 from yente import settings
 from yente.data.common import EntityExample, ScoredEntityResponse
 from yente.data.entity import Entity
+from yente.data.match_v1 import EchoedEntityExample
 from yente.logs import get_logger
 from yente.provider import SearchProvider
 from yente.routers.util import get_algorithm_by_name
@@ -120,14 +124,57 @@ async def score_candidates(
     )
 
 
-def echo_example(example: EntityExample, entity: Entity) -> EntityExample:
+QueryHasher = Callable[[EntityExample], str | None]
+
+
+def default_query_hash(example: EntityExample) -> str:
+    """Default SHA-256 hash over schema and normalized properties."""
+    normalized_props: dict[str, list[str]] = {}
+    for prop, raw_val in sorted(example.properties.items()):
+        values = raw_val if isinstance(raw_val, list) else [raw_val]
+        normalized_props[prop] = sorted(str(v) for v in values if v is not None)
+
+    payload = {
+        "schema": example.schema_,
+        "properties": normalized_props,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def get_query_hasher() -> QueryHasher:
+    """Return the active query hasher (overridable via FastAPI dependency_overrides)."""
+    return default_query_hash
+
+
+QueryHasherDep = Annotated[QueryHasher, Depends(get_query_hasher)]
+
+
+def safe_query_signature(hasher: QueryHasher, example: EntityExample) -> str | None:
+    try:
+        return hasher(example)
+    except Exception:
+        log.warning(
+            "Failed to compute query signature",
+            schema=example.schema_,
+            exc_info=True,
+        )
+        return None
+
+
+def echo_example(
+    example: EntityExample,
+    entity: Entity,
+    signature: str | None = None,
+) -> EchoedEntityExample:
     """The parsed query entity as returned in the response."""
     # Restore the caller-supplied id on the echoed query only. The internal
     # entity keeps its checksum-derived id so scoring/candidate-dedup can't
     # be influenced by a caller picking an id that collides with a real
     # dataset entity.
-    return EntityExample(
+    return EchoedEntityExample(
         id=example.id,
         schema=entity.schema.name,
         properties=dict(entity.properties),
+        signature=signature,
     )

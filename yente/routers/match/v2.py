@@ -24,6 +24,7 @@ from yente.data.common import EntityExample, ErrorResponse, ScoredEntity, TotalS
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog
 from yente.data.match_v2 import (
+    EchoedQueryEntity,
     EntityMatches,
     EntityMatchQuery,
     MatcherOptions,
@@ -32,8 +33,10 @@ from yente.data.match_v2 import (
 )
 from yente.logs import get_logger
 from yente.routers.match import (
+    QueryHasherDep,
     build_match_query,
     candidate_count,
+    safe_query_signature,
     score_candidates,
 )
 from yente.routers.util import ProviderDep, find_algorithm
@@ -263,6 +266,7 @@ def check_matcher_options(
 )
 async def match(
     provider: ProviderDep,
+    query_hasher: QueryHasherDep,
     match: Annotated[EntityMatchQuery, Body(openapi_examples=MATCH_EXAMPLES)],
 ) -> EntityMatches:
     """***Beta:** This endpoint is released for wider testing and is not yet recommended
@@ -416,11 +420,21 @@ async def match(
         invalid_values=match.invalid_values,
         warnings=len(warnings),
     )
+    signature = safe_query_signature(
+        query_hasher,
+        EntityExample(
+            id=None,
+            schema=match.query.schema_,
+            properties=match.query.model_dump()["properties"],
+        ),
+    )
     return EntityMatches(
         results=results,
         total=TotalSpec(value=total, relation="eq"),
-        query=QueryEntity(
-            schema=entity.schema.name, properties=dict(entity.properties)
+        query=EchoedQueryEntity(
+            schema=entity.schema.name,
+            properties=dict(entity.properties),
+            signature=signature,
         ),
         warnings=warnings,
     )

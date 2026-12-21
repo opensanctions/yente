@@ -62,6 +62,13 @@ class QueryEntity(BaseModel):
     )
 
 
+class EchoedQueryEntity(QueryEntity):
+    signature: str | None = Field(
+        None,
+        description="Stable hash signature of the submitted query entity.",
+    )
+
+
 class MatcherOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -149,7 +156,7 @@ class ValidationErrorResponse(BaseModel):
 class EntityMatchQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: QueryEntity
+    query: EchoedQueryEntity
     invalid_values: Literal["reject", "drop"] = Field(
         default="reject",
         title="How to handle invalid query entity property values",
