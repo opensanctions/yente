@@ -20,22 +20,33 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install grype
+        id: grype
         uses: anchore/scan-action/download-grype@v7
 
       - name: Scan latest published image
         id: scan
-        continue-on-error: true
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
         run: |
-          set -uo pipefail
-          grype "ghcr.io/opensanctions/yente:latest" \
+          # Findings make grype exit non-zero, so errexit must be off to record the code.
+          set +e -uo pipefail
+          "$GRYPE" "ghcr.io/opensanctions/yente:latest" \
             --vex security/vex/openvex.json \
             --fail-on high \
             -o table \
             | tee scan-output.txt
-          echo "exitcode=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          exitcode=${PIPESTATUS[0]}
+          echo "exitcode=${exitcode}" >> "$GITHUB_OUTPUT"
+
+          # Exit code 2 means findings at or above --fail-on. Any other non-zero code
+          # means the scan did not complete, which must fail the job.
+          if [ "$exitcode" -ne 0 ] && [ "$exitcode" -ne 2 ]; then
+            echo "::error::grype did not complete (exit code ${exitcode})"
+            exit "$exitcode"
+          fi
 
       - name: Open or update tracking issue
-        if: steps.scan.outputs.exitcode != '0'
+        if: steps.scan.outputs.exitcode == '2'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -46,8 +57,13 @@ jobs:
             --state open \
             --json number \
             -q '.[0].number // empty')
-          BODY=$(printf 'Weekly grype scan of `ghcr.io/opensanctions/yente:latest` reported findings not suppressed by `security/vex/openvex.json`. Triage each: decide `not_affected` (+ justification), `affected` (+ planned response), or `under_investigation`. Update the VEX file and re-run the workflow.\n\n```\n%s\n```\n\nWorkflow run: %s/%s/actions/runs/%s' \
-            "$(cat scan-output.txt)" \
+
+          # GitHub rejects issue bodies over 65536 characters, and the full table can exceed that.
+          FINDINGS=$(grep -E '^NAME|[[:space:]](High|Critical)[[:space:]]' scan-output.txt | sed 's/[[:space:]]*$//')
+          FINDINGS=${FINDINGS:0:60000}
+
+          BODY=$(printf 'Weekly grype scan of `ghcr.io/opensanctions/yente:latest` reported high or critical findings not suppressed by `security/vex/openvex.json`. Triage each: decide `not_affected` (+ justification), `affected` (+ planned response), or `under_investigation`. Update the VEX file and re-run the workflow.\n\n```\n%s\n```\n\nThe full table, including lower severities, is in the workflow run log: %s/%s/actions/runs/%s' \
+            "$FINDINGS" \
             "${GITHUB_SERVER_URL}" \
             "${GITHUB_REPOSITORY}" \
             "${GITHUB_RUN_ID}")
