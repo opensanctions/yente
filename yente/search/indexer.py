@@ -3,29 +3,17 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any
 
-from followthemoney import registry
-from followthemoney.exc import FollowTheMoneyException
-from followthemoney.names import entity_names
-
 from yente import settings
 from yente.data import get_catalog
 from yente.data.dataset import Dataset
-from yente.data.entity import Entity
 from yente.data.manifest import Catalog
 from yente.data.metrics import update_dataset_version_metric
 from yente.data.updater import DatasetUpdater
-from yente.data.util import (
-    address_token_variants,
-    address_tokens,
-    deletion_variants,
-    entity_weak_names,
-    expand_dates,
-    index_symbols,
-)
 from yente.logs import get_logger
 from yente.provider import SearchProvider, with_provider
 from yente.search import audit_log
 from yente.search.audit_log import AuditLogEventType, get_audit_log_index_name
+from yente.search.documents import build_entity_action
 from yente.search.lock import (
     LockSession,
     acquire_lock,
@@ -34,13 +22,7 @@ from yente.search.lock import (
     release_lock,
 )
 from yente.search.mapping import (
-    ADDRESS_TOKENS_FIELD,
-    ADDRESS_VARIANTS_FIELD,
     INDEX_SETTINGS,
-    NAME_JOINED_FIELD,
-    NAME_PART_FIELD,
-    NAME_SYMBOLS_FIELD,
-    NAME_VARIANTS_FIELD,
     make_entity_mapping,
 )
 from yente.search.versions import (
@@ -55,42 +37,11 @@ log = get_logger(__name__)
 lock = threading.Lock()
 
 
-def build_entity_action(
-    index: str,
-    op_code: str,
-    entity_data: dict[str, Any],
-    datasets: set[str],
-    dataset: Dataset,
-) -> dict[str, Any] | None:
-    """Build a single bulk action dict from a raw entity op, or None on error."""
-    if op_code == "DEL":
-        return {
-            "_op_type": "delete",
-            "_index": index,
-            "_id": entity_data["id"],
-        }
-    try:
-        entity = Entity.from_dict(entity_data)
-        entity.datasets = entity.datasets.intersection(datasets)
-        if not len(entity.datasets):
-            entity.datasets.add(dataset.name)
-        if dataset.ns is not None:
-            entity = dataset.ns.apply(entity)
-        return {
-            "_index": index,
-            "_id": entity.id,
-            "_source": build_indexable_entity_doc(entity),
-        }
-    except FollowTheMoneyException as exc:
-        log.error(f"Invalid entity: {exc}", data=entity_data)
-        return None
-
-
 async def iter_entity_docs(
     updater: DatasetUpdater, index: str
 ) -> AsyncGenerator[dict[str, Any], None]:
     dataset = updater.dataset
-    datasets = set(dataset.dataset_names)
+    dataset_names = frozenset(dataset.dataset_names)
     idx = 0
     ops: dict[str, int] = {"ADD": 0, "DEL": 0, "MOD": 0}
     async for data in updater.load():
@@ -99,7 +50,9 @@ async def iter_entity_docs(
         op_code = data["op"]
         idx += 1
         ops[op_code] += 1
-        action = build_entity_action(index, op_code, data["entity"], datasets, dataset)
+        action = build_entity_action(
+            index, op_code, data["entity"], dataset_names, dataset.name, dataset.ns
+        )
         if action is not None:
             yield action
     log.info(
@@ -108,48 +61,6 @@ async def iter_entity_docs(
         modified=ops["MOD"],
         deleted=ops["DEL"],
     )
-
-
-def build_indexable_entity_doc(entity: Entity) -> dict[str, Any]:
-    doc = entity.to_dict(matchable=True)
-    entity_id = doc.pop("id")
-    doc["entity_id"] = entity_id
-
-    # Total number of values in the entity, used to up-score on
-    # large (i.e. important) entities.
-    doc["entity_values_count"] = sum([len(v) for v in doc["properties"].values()])
-
-    name_parts: set[str] = set()
-    name_symbols: set[str] = set()
-    name_joined: set[str] = set()
-    name_variants: set[str] = set()
-    names = entity_names(
-        entity, infer_initials=False, phonetics=False, consolidate=False
-    )
-    for name in names:
-        name_symbols.update(index_symbols(name.symbols))
-        comparables = [part.comparable for part in name.parts]
-        for comparable in comparables:
-            if comparable not in name_parts:
-                name_parts.add(comparable)
-                name_variants.update(deletion_variants(comparable))
-        if len(comparables) > 0:
-            name_joined.add("".join(comparables))
-
-    for weak in entity_weak_names(entity):
-        name_parts.add(weak)
-
-    doc[NAME_PART_FIELD] = list(name_parts)
-    doc[NAME_SYMBOLS_FIELD] = list(name_symbols)
-    doc[NAME_JOINED_FIELD] = list(name_joined)
-    doc[NAME_VARIANTS_FIELD] = list(name_variants)
-    tokens = address_tokens(entity)
-    doc[ADDRESS_TOKENS_FIELD] = list(tokens)
-    doc[ADDRESS_VARIANTS_FIELD] = list(address_token_variants(tokens))
-    if registry.date.group is not None:
-        doc[registry.date.group] = expand_dates(doc.pop(registry.date.group, []))
-    doc["text"] = entity.pop("indexText")
-    return doc
 
 
 async def get_index_version(provider: SearchProvider, dataset: Dataset) -> str | None:
