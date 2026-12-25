@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import orjson
 import pytest
 
 from yente import settings
@@ -11,8 +12,8 @@ from yente.data.loader import (
     ChecksumError,
     ResumableDownload,
     SourceChangedError,
-    load_json_lines,
-    split_json_lines,
+    load_lines,
+    split_lines,
 )
 
 
@@ -22,49 +23,49 @@ async def _aiter(chunks: list[bytes]):
 
 
 @pytest.mark.asyncio
-async def test_split_json_lines_record_per_chunk() -> None:
+async def test_split_lines_record_per_chunk() -> None:
     chunks = [b'{"a":1}\n', b'{"b":2}\n']
-    out = [x async for x in split_json_lines(_aiter(chunks))]
-    assert out == [{"a": 1}, {"b": 2}]
+    out = [x async for x in split_lines(_aiter(chunks))]
+    assert out == [b'{"a":1}', b'{"b":2}']
 
 
 @pytest.mark.asyncio
-async def test_split_json_lines_multiple_records_in_one_chunk() -> None:
+async def test_split_lines_multiple_records_in_one_chunk() -> None:
     chunks = [b'{"a":1}\n{"b":2}\n{"c":3}\n']
-    out = [x async for x in split_json_lines(_aiter(chunks))]
-    assert out == [{"a": 1}, {"b": 2}, {"c": 3}]
+    out = [x async for x in split_lines(_aiter(chunks))]
+    assert out == [b'{"a":1}', b'{"b":2}', b'{"c":3}']
 
 
 @pytest.mark.asyncio
-async def test_split_json_lines_record_split_across_chunks() -> None:
+async def test_split_lines_record_split_across_chunks() -> None:
     chunks = [b'{"a":', b"1", b"}\n"]
-    out = [x async for x in split_json_lines(_aiter(chunks))]
-    assert out == [{"a": 1}]
+    out = [x async for x in split_lines(_aiter(chunks))]
+    assert out == [b'{"a":1}']
 
 
 @pytest.mark.asyncio
-async def test_split_json_lines_trailing_record_without_newline() -> None:
+async def test_split_lines_trailing_record_without_newline() -> None:
     chunks = [b'{"a":1}\n{"b":2}']
-    out = [x async for x in split_json_lines(_aiter(chunks))]
-    assert out == [{"a": 1}, {"b": 2}]
+    out = [x async for x in split_lines(_aiter(chunks))]
+    assert out == [b'{"a":1}', b'{"b":2}']
 
 
 @pytest.mark.asyncio
-async def test_split_json_lines_skips_empty_lines() -> None:
+async def test_split_lines_skips_empty_lines() -> None:
     chunks = [b'\n\n{"a":1}\n\n{"b":2}\n\n']
-    out = [x async for x in split_json_lines(_aiter(chunks))]
-    assert out == [{"a": 1}, {"b": 2}]
+    out = [x async for x in split_lines(_aiter(chunks))]
+    assert out == [b'{"a":1}', b'{"b":2}']
 
 
 @pytest.mark.asyncio
-async def test_split_json_lines_empty_input() -> None:
+async def test_split_lines_empty_input() -> None:
     chunks: list[bytes] = []
-    out = [x async for x in split_json_lines(_aiter(chunks))]
+    out = [x async for x in split_lines(_aiter(chunks))]
     assert out == []
 
 
 @pytest.mark.asyncio
-async def test_load_json_lines_file_branch_matching_checksum(
+async def test_load_lines_file_branch_matching_checksum(
     httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(settings, "STREAM_LOAD", False)
@@ -76,16 +77,16 @@ async def test_load_json_lines_file_branch_matching_checksum(
 
     lines = [
         x
-        async for x in load_json_lines(
+        async for x in load_lines(
             url, "test-match", expected_checksum=sha1(content).hexdigest()
         )
     ]
-    assert lines == [{"a": 1}, {"b": 2}]
+    assert lines == [b'{"a":1}', b'{"b":2}']
     assert not (tmp_path / "test-match").exists()
 
 
 @pytest.mark.asyncio
-async def test_load_json_lines_file_branch_mismatched_checksum(
+async def test_load_lines_file_branch_mismatched_checksum(
     httpx_mock: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(settings, "STREAM_LOAD", False)
@@ -96,12 +97,7 @@ async def test_load_json_lines_file_branch_mismatched_checksum(
     httpx_mock.add_response(200, url=url, content=content)
 
     with pytest.raises(ChecksumError):
-        [
-            x
-            async for x in load_json_lines(
-                url, "test-mismatch", expected_checksum="0" * 40
-            )
-        ]
+        [x async for x in load_lines(url, "test-mismatch", expected_checksum="0" * 40)]
     assert not (tmp_path / "test-mismatch").exists()
 
 
@@ -130,8 +126,8 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _load_ids(checksum: str | None = None) -> list[int]:
     checksum = checksum or sha1(CONTENT).hexdigest()
-    lines = load_json_lines(URL, "test-resume", expected_checksum=checksum)
-    return [x["id"] async for x in lines]
+    lines = load_lines(URL, "test-resume", expected_checksum=checksum)
+    return [orjson.loads(x)["id"] async for x in lines]
 
 
 @pytest.mark.asyncio

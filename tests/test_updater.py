@@ -64,10 +64,9 @@ async def test_updater(httpx_mock: Any) -> None:
     assert updater.needs_update()
     assert updater.delta_urls is None
 
-    operations = [x async for x in updater.load()]
-    assert len(operations) == 7, operations
-    for op in operations:
-        assert op["op"] == "ADD"
+    entities = [json.loads(x) async for x in updater.load()]
+    assert len(entities) == 7
+    assert all("schema" in entity for entity in entities)
 
     base_version = dataset.model.version
     dataset.model.version = "20240528134729-3iv"
@@ -100,10 +99,10 @@ async def test_updater(httpx_mock: Any) -> None:
     assert len(updater.delta_urls) == 4
 
     operations = [x async for x in updater.load()]
-    assert len(operations) == 6, operations
+    assert len(operations) == 6
     ops = {"ADD": 0, "DEL": 0, "MOD": 0}
     for op in operations:
-        ops[op["op"]] += 1
+        ops[json.loads(op)["op"]] += 1
 
     assert ops["ADD"] == 4
     assert ops["DEL"] == 1

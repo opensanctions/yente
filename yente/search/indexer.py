@@ -3,6 +3,8 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any
 
+import orjson
+
 from yente import settings
 from yente.data import get_catalog
 from yente.data.dataset import Dataset
@@ -44,14 +46,17 @@ async def iter_entity_docs(
     dataset_names = frozenset(dataset.dataset_names)
     idx = 0
     ops: dict[str, int] = {"ADD": 0, "DEL": 0, "MOD": 0}
-    async for data in updater.load():
+    async for line in updater.load():
         if idx % 1000 == 0 and idx > 0:
             log.info(f"Index: {idx} entities...", index=index)
-        op_code = data["op"]
+        data = orjson.loads(line)
+        op_code, entity = (
+            (data["op"], data["entity"]) if updater.is_incremental else ("ADD", data)
+        )
         idx += 1
         ops[op_code] += 1
         action = build_entity_action(
-            index, op_code, data["entity"], dataset_names, dataset.name, dataset.ns
+            index, op_code, entity, dataset_names, dataset.name, dataset.ns
         )
         if action is not None:
             yield action

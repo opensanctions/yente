@@ -17,6 +17,8 @@ from yente.logs import get_logger
 
 log = get_logger(__name__)
 
+READ_CHUNK_SIZE = 1024 * 1024
+
 
 class ChecksumError(Exception):
     """Raised when the SHA1 checksum of a downloaded resource does not match the catalog."""
@@ -204,35 +206,41 @@ async def fetch_url_to_path(url: str, path: Path, auth_token: str | None = None)
     return download.checksum
 
 
-async def read_path_lines(path: Path) -> AsyncGenerator[Any, None]:
+async def read_path_chunks(path: Path) -> AsyncGenerator[bytes, None]:
+    # Reading line by line would cost a round trip to the aiofiles thread per line.
     async with aiofiles.open(path, "rb") as fh:
-        async for line in fh:
-            yield orjson.loads(line)
+        while chunk := await fh.read(READ_CHUNK_SIZE):
+            yield chunk
 
 
-async def split_json_lines(chunks: AsyncIterable[bytes]) -> AsyncGenerator[Any, None]:
-    """Split byte chunks on newlines and yield each non-empty line as parsed JSON."""
-    buf = b""
+async def split_lines(chunks: AsyncIterable[bytes]) -> AsyncGenerator[bytes, None]:
+    """Split byte chunks on newlines and yield each non-empty line."""
+    pending: list[bytes] = []
     async for chunk in chunks:
-        buf += chunk
-        while b"\n" in buf:
-            raw_line, buf = buf.split(b"\n", 1)
-            if raw_line.strip():
-                yield orjson.loads(raw_line)
-    if buf.strip():
-        yield orjson.loads(buf)
+        pending.append(chunk)
+        if b"\n" not in chunk:
+            continue
+        lines = b"".join(pending).split(b"\n")
+        pending = [lines.pop()]
+        for line in lines:
+            if line.strip():
+                yield line
+    tail = b"".join(pending)
+    if tail.strip():
+        yield tail
 
 
-async def load_json_lines(
+async def load_lines(
     url: str,
     base_name: str,
     auth_token: str | None = None,
     expected_checksum: str | None = None,
-) -> AsyncGenerator[Any, None]:
+) -> AsyncGenerator[bytes, None]:
+    """Yield the non-empty lines of a JSON lines file, without parsing them."""
     path = get_url_local_path(url)
     if path is not None:
         log.info("Reading local data", url=url, path=path.as_posix())
-        async for line in read_path_lines(path):
+        async for line in split_lines(read_path_chunks(path)):
             yield line
         return
 
@@ -242,14 +250,14 @@ async def load_json_lines(
         log.info("Fetching data", url=url, path=path.as_posix())
         try:
             actual_checksum = await fetch_url_to_path(url, path, auth_token=auth_token)
-            async for line in read_path_lines(path):
+            async for line in split_lines(read_path_chunks(path)):
                 yield line
         finally:
             path.unlink(missing_ok=True)
     else:
         log.info("Streaming data", url=url)
         download = ResumableDownload(url, auth_token=auth_token)
-        async for line in split_json_lines(download):
+        async for line in split_lines(download):
             yield line
         actual_checksum = download.checksum
 

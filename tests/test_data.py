@@ -8,7 +8,7 @@ from rigour.names import NamePartTag
 from yente import settings
 from yente.data import get_catalog
 from yente.data.dataset import Dataset
-from yente.data.loader import load_json_lines
+from yente.data.loader import load_lines
 from yente.data.manifest import Catalog, Manifest
 from yente.data.util import expand_dates, get_url_local_path
 from yente.exc import YenteConfigError
@@ -124,7 +124,7 @@ async def test_local_dataset():
     assert ds.model.entities_url is not None
     assert "entities.ftm.json" in ds.model.entities_url
     lines = []
-    async for line in load_json_lines(ds.model.entities_url, "test"):
+    async for line in load_lines(ds.model.entities_url, "test"):
         lines.append(line)
     assert len(lines) > 10, lines
 
