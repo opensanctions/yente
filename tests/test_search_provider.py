@@ -1,4 +1,5 @@
 # mypy: ignore-errors
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,7 +10,7 @@ from opensearchpy.exceptions import NotFoundError as OpenSearchNotFoundError
 from opensearchpy.exceptions import TransportError as OpenSearchTransportError
 
 from yente import settings
-from yente.provider import SearchProvider
+from yente.provider import SearchProvider, base
 from yente.provider.elastic import ElasticSearchProvider
 from yente.provider.exc import (
     SearchProviderError,
@@ -289,7 +290,7 @@ def elastic_provider_searching_with(search: AsyncMock) -> ElasticSearchProvider:
 def opensearch_provider_searching_with(search: AsyncMock) -> OpenSearchProvider:
     """A provider whose index answers a search with the given mock."""
     return OpenSearchProvider(
-        MagicMock(search=search), service_type=OpenSearchServiceType.ES
+        MagicMock(search=search), MagicMock(), service_type=OpenSearchServiceType.ES
     )
 
 
@@ -433,7 +434,50 @@ async def test_opensearch_check_health_reports_a_missing_index_as_not_ready():
         side_effect=OpenSearchNotFoundError(404, "index_not_found_exception", {})
     )
     client = MagicMock(cluster=MagicMock(health=health))
-    provider = OpenSearchProvider(client, service_type=OpenSearchServiceType.ES)
+    provider = OpenSearchProvider(
+        client, MagicMock(), service_type=OpenSearchServiceType.ES
+    )
 
     with pytest.raises(SearchProviderUnavailableError):
         await provider.check_health("idx")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_class", [OpenSearchProvider, ElasticSearchProvider])
+async def test_bulk_write_survives_a_lost_delete_response(monkeypatch, provider_class):
+    """The first attempt deletes the document, but its response never arrives. The
+    second finds nothing to delete, which must not count as an error."""
+    bulk_requests = 0
+
+    async def handle(reader, writer):
+        nonlocal bulk_requests
+        head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+
+        body = b"{}"
+        if "/_bulk" in head.splitlines()[0]:
+            bulk_requests += 1
+            body = b'{"items": [{"delete": {"status": 404}}]}'
+
+        if bulk_requests != 1:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"X-Elastic-Product: Elasticsearch\r\nConnection: close\r\n"
+                b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+            )
+            await writer.drain()
+
+        writer.close()
+
+    monkeypatch.setattr(base, "BULK_MAX_BACKOFF", 0.0)
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(settings, "INDEX_URL", f"http://127.0.0.1:{port}")
+
+    async with server:
+        provider = await provider_class.create()
+        try:
+            await provider.bulk_write([b'{"delete":{"_index":"idx","_id":"gone"}}\n'])
+        finally:
+            await provider.close()
+
+    assert bulk_requests == 2

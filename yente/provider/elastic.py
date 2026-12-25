@@ -18,7 +18,7 @@ from elasticsearch.helpers import BulkIndexError, async_bulk
 from yente import settings
 from yente.logs import get_logger
 from yente.middleware.trace_context import get_trace_context
-from yente.provider.base import RETRY_STATUS, SearchProvider
+from yente.provider.base import BULK_TIMEOUT, RETRY_STATUS, SearchProvider
 from yente.provider.exc import (
     SearchProviderError,
     SearchProviderInvalidQueryError,
@@ -380,3 +380,38 @@ class ElasticSearchProvider(SearchProvider):
             if exc.status_code in RETRY_STATUS:
                 raise SearchProviderUnavailableError(f"Could not index: {exc}") from exc
             raise
+
+    async def _bulk_request(self, operations: list[bytes]) -> list[dict[str, Any]]:
+        # The transport retries without a pause between attempts, which does not help
+        # against an outage. bulk_write does the retries instead.
+        client = self.client(request_timeout=BULK_TIMEOUT, max_retries=0)
+        try:
+            # client.bulk() sends a PUT, which aiohttp repeats by itself if the
+            # connection drops. A repeated delete then looks like a missing document.
+            # Alternative, while still using bulk() would be to accept any 404 as
+            # idempotent and not fail the operation, which could be argued for but
+            # is a change in semantics.
+            response = await client.perform_request(
+                "POST",
+                "/_bulk",
+                params={"filter_path": "items.*.status,items.*.error"},
+                headers={
+                    "accept": "application/json",
+                    "content-type": "application/x-ndjson",
+                },
+                body=operations,
+                endpoint_id="bulk",
+            )
+        except (ConnectionError, ConnectionTimeout) as exc:
+            raise SearchProviderUnavailableError(
+                f"Could not reach index: {exc}"
+            ) from exc
+        except ApiError as exc:
+            if exc.status_code in RETRY_STATUS:
+                raise SearchProviderUnavailableError(
+                    f"Index rejected bulk request: {exc}"
+                ) from exc
+            raise SearchProviderError(f"Could not index entities: {exc}") from exc
+        except TransportError as exc:
+            raise SearchProviderError(f"Could not index entities: {exc}") from exc
+        return cast(list[dict[str, Any]], response.body.get("items", []))
