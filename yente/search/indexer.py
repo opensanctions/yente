@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from yente import settings
@@ -33,6 +34,21 @@ from yente.search.versions import (
 
 log = get_logger(__name__)
 lock = threading.Lock()
+
+
+async def retry_step(step: Callable[[], Awaitable[object]]) -> None:
+    """Run one of the steps that put a finished index into service, and repeat it on
+    errors for about a minute. At worst, that logs an audit message twice."""
+    for delay in (2, 4, 8, 16, 32):
+        try:
+            await step()
+            return
+        # The providers don't wrap all client errors, and a needless retry is cheap
+        # compared to indexing everything again.
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"Could not finish index, retrying in {delay}s: {exc}")
+            await asyncio.sleep(delay)
+    await step()
 
 
 async def get_index_version(provider: SearchProvider, dataset: Dataset) -> str | None:
@@ -108,15 +124,6 @@ async def index_entities(
 
     try:
         await write_entities(provider, updater, next_index, lock_session)
-        await audit_log.log_audit_message(
-            provider,
-            AuditLogEventType.REINDEX_COMPLETED,
-            index=next_index,
-            dataset=dataset.name,
-            dataset_version=updater.target_version,
-            message=f"{'Incremental' if is_partial_reindex else 'Full'} reindex of {dataset.name} to {next_index} completed",
-        )
-
     except Exception as exc:
         detail = getattr(exc, "detail", str(exc))
         log.exception(
@@ -146,6 +153,18 @@ async def index_entities(
             )
         raise
 
+    # From here on the index is complete, so a brief outage must not discard it.
+    await retry_step(
+        lambda: audit_log.log_audit_message(
+            provider,
+            AuditLogEventType.REINDEX_COMPLETED,
+            index=next_index,
+            dataset=dataset.name,
+            dataset_version=updater.target_version,
+            message=f"{'Incremental' if is_partial_reindex else 'Full'} reindex of {dataset.name} to {next_index} completed",
+        )
+    )
+
     # Always overwrite metadata: a fresh index has none, and a cloned index
     # inherits the source's _meta (mappings can't be overridden in a clone request).
     #
@@ -155,15 +174,12 @@ async def index_entities(
     index_metadata: dict[str, Any] = {}
     if dataset.model.last_export is not None:
         index_metadata["last_export"] = dataset.model.last_export.isoformat()
-    await provider.set_index_metadata(next_index, index_metadata)
-
-    await provider.refresh(index=next_index)
+    await retry_step(lambda: provider.set_index_metadata(next_index, index_metadata))
+    await retry_step(lambda: provider.refresh(index=next_index))
     dataset_prefix = build_index_name_prefix(dataset.name)
     # FIXME: we're not actually deleting old indexes here any more!
-    await provider.rollover_index(
-        alias,
-        next_index,
-        prefix=dataset_prefix,
+    await retry_step(
+        lambda: provider.rollover_index(alias, next_index, prefix=dataset_prefix)
     )
     await audit_log.log_audit_message(
         provider,
