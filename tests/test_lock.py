@@ -1,9 +1,10 @@
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from yente.provider import SearchProvider
+from yente.provider.exc import SearchProviderError, SearchProviderUnavailableError
 from yente.search.lock import (
     acquire_lock,
     get_lock_index_name,
@@ -108,3 +109,15 @@ async def test_refresh_expired_lock(search_provider: SearchProvider):
 
     # Clean up
     await release_lock(search_provider, lock_session)
+
+
+@pytest.mark.asyncio
+async def test_acquire_lock_index_unavailable():
+    """Test that an outage while checking an existing lock is not reported as a taken lock"""
+    provider = AsyncMock(spec=SearchProvider)
+    provider.get_all_indices.return_value = [get_lock_index_name()]
+    provider.bulk_index.side_effect = SearchProviderError("conflict")
+    provider.get_document.side_effect = SearchProviderUnavailableError("down")
+
+    with pytest.raises(SearchProviderUnavailableError):
+        await acquire_lock(provider)

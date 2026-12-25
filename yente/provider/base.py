@@ -1,6 +1,9 @@
 from collections.abc import AsyncIterable, Iterable
 from typing import Any
 
+# The statuses of a request or a document that was rejected for a passing reason.
+RETRY_STATUS = (429, 502, 503, 504)
+
 
 class SearchProvider:
     async def close(self) -> None:

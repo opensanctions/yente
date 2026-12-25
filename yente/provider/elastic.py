@@ -18,7 +18,7 @@ from elasticsearch.helpers import BulkIndexError, async_bulk
 from yente import settings
 from yente.logs import get_logger
 from yente.middleware.trace_context import get_trace_context
-from yente.provider.base import SearchProvider
+from yente.provider.base import RETRY_STATUS, SearchProvider
 from yente.provider.exc import (
     SearchProviderError,
     SearchProviderInvalidQueryError,
@@ -337,7 +337,17 @@ class ElasticSearchProvider(SearchProvider):
         # The lock document is missing when no yente instance holds the lock.
         except NotFoundError:
             return None
+        # The indexer keeps its lock while the index is briefly unreachable, but gives
+        # it up on any other error.
+        except (ConnectionError, ConnectionTimeout) as exc:
+            raise SearchProviderUnavailableError(
+                f"Error getting document: {exc}"
+            ) from exc
         except Exception as exc:
+            if isinstance(exc, ApiError) and exc.status_code in RETRY_STATUS:
+                raise SearchProviderUnavailableError(
+                    f"Error getting document: {exc}"
+                ) from exc
             raise SearchProviderError(f"Error getting document: {exc}") from exc
 
     async def bulk_index(
@@ -364,3 +374,9 @@ class ElasticSearchProvider(SearchProvider):
             raise SearchProviderError(
                 f"Could not index entities: {exc} (see log for sample errors)"
             ) from exc
+        except (ConnectionError, ConnectionTimeout) as exc:
+            raise SearchProviderUnavailableError(f"Could not index: {exc}") from exc
+        except ApiError as exc:
+            if exc.status_code in RETRY_STATUS:
+                raise SearchProviderUnavailableError(f"Could not index: {exc}") from exc
+            raise

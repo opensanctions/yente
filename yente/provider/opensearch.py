@@ -16,7 +16,7 @@ from opentelemetry import trace
 
 from yente import settings
 from yente.logs import get_logger
-from yente.provider.base import SearchProvider
+from yente.provider.base import RETRY_STATUS, SearchProvider
 from yente.provider.exc import (
     SearchProviderError,
     SearchProviderInvalidQueryError,
@@ -45,6 +45,13 @@ def traced(method: Callable[..., Any]) -> Callable[..., Any]:
         return await method(self, *args, **kwargs)
 
     return wrapper
+
+
+def is_unavailable(exc: Exception | None) -> bool:
+    """Whether a request failed for a reason that is likely to pass."""
+    if isinstance(exc, ConnectionError):
+        return True
+    return isinstance(exc, TransportError) and exc.status_code in RETRY_STATUS
 
 
 class OpenSearchServiceType(StrEnum):
@@ -383,6 +390,14 @@ class OpenSearchProvider(SearchProvider):
         # The lock document is missing when no yente instance holds the lock.
         except NotFoundError:
             return None
+        # The indexer keeps its lock while the index is briefly unreachable, but gives
+        # it up on any other error.
+        except TransportError as exc:
+            if is_unavailable(exc):
+                raise SearchProviderUnavailableError(
+                    f"Error getting document: {exc}"
+                ) from exc
+            raise SearchProviderError(f"Error getting document: {exc}") from exc
         except Exception as exc:
             raise SearchProviderError(f"Error getting document: {exc}") from exc
 
@@ -435,4 +450,8 @@ class OpenSearchProvider(SearchProvider):
             # the index rejects a create for a lock document that exists, so
             # acquire_lock sees that another instance holds the lock.
             if not ok:
-                raise SearchProviderError(f"Could not index entity: {item!r}")
+                ((_, result),) = item.items()
+                msg = f"Could not index entity: {item!r}"
+                if is_unavailable(result.get("exception")):
+                    raise SearchProviderUnavailableError(msg)
+                raise SearchProviderError(msg)

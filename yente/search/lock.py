@@ -5,7 +5,7 @@ from typing import Any
 
 from yente import logs, settings
 from yente.provider.base import SearchProvider
-from yente.provider.exc import SearchProviderError
+from yente.provider.exc import SearchProviderError, SearchProviderUnavailableError
 
 LOCK_EXPIRATION_TIME = timedelta(minutes=10)
 # We use a single lock document for everything, this could be expanded to support more granular lockin in the future.
@@ -103,6 +103,9 @@ async def acquire_lock(provider: SearchProvider) -> LockSession | None:
         # We succeeded in acquiring the lock
         log.info(f"Acquired lock {lock_session.id}")
         return lock_session
+    except SearchProviderUnavailableError:
+        # Says nothing about the lock, so don't report it as taken.
+        raise
     except SearchProviderError as e:
         # NOTE: Because it's a bulk operation (to keep the provider interface lean),
         # we don't get detailed error information, so the error we're catching isn't
@@ -158,6 +161,8 @@ async def acquire_lock(provider: SearchProvider) -> LockSession | None:
         log.info(f"Acquired lock {lock_session.id}")
         return lock_session
 
+    except SearchProviderUnavailableError:
+        raise
     except SearchProviderError as e:
         # NOTE: Because it's a bulk operation (to keep the provider interface lean),
         # we don't get detailed error information, so the error we're catching isn't
@@ -215,6 +220,8 @@ async def refresh_lock(provider: SearchProvider, lock_session: LockSession) -> b
 
     Assumes the lock is already being held by the caller.
     Returns True if the lock was successfully refreshed, False otherwise.
+    Raises SearchProviderUnavailableError if the index can't be reached. The lock is
+    then still held until it expires.
     """
     log.debug(f"Refreshing lock {lock_session.id}")
     try:
@@ -257,6 +264,8 @@ async def refresh_lock(provider: SearchProvider, lock_session: LockSession) -> b
         log.info(f"Refreshed lock {lock_session.id}")
         return True
 
+    except SearchProviderUnavailableError:
+        raise
     except SearchProviderError as e:
         # We don't expect this to ever happen, since we expected to be the ones holding the lock and
         # therefore not racing others to it. But just in case, bail out.
