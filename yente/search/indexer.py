@@ -1,9 +1,6 @@
 import asyncio
 import threading
-from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any
-
-import orjson
 
 from yente import settings
 from yente.data import get_catalog
@@ -15,18 +12,17 @@ from yente.logs import get_logger
 from yente.provider import SearchProvider, with_provider
 from yente.search import audit_log
 from yente.search.audit_log import AuditLogEventType, get_audit_log_index_name
-from yente.search.documents import build_entity_action
 from yente.search.lock import (
     LockSession,
     acquire_lock,
     get_lock_index_name,
-    refresh_lock,
     release_lock,
 )
 from yente.search.mapping import (
     INDEX_SETTINGS,
     make_entity_mapping,
 )
+from yente.search.pipeline import write_entities
 from yente.search.versions import (
     IndexInfo,
     build_index_name,
@@ -37,35 +33,6 @@ from yente.search.versions import (
 
 log = get_logger(__name__)
 lock = threading.Lock()
-
-
-async def iter_entity_docs(
-    updater: DatasetUpdater, index: str
-) -> AsyncGenerator[dict[str, Any], None]:
-    dataset = updater.dataset
-    dataset_names = frozenset(dataset.dataset_names)
-    idx = 0
-    ops: dict[str, int] = {"ADD": 0, "DEL": 0, "MOD": 0}
-    async for line in updater.load():
-        if idx % 1000 == 0 and idx > 0:
-            log.info(f"Index: {idx} entities...", index=index)
-        data = orjson.loads(line)
-        op_code, entity = (
-            (data["op"], data["entity"]) if updater.is_incremental else ("ADD", data)
-        )
-        idx += 1
-        ops[op_code] += 1
-        action = build_entity_action(
-            index, op_code, entity, dataset_names, dataset.name, dataset.ns
-        )
-        if action is not None:
-            yield action
-    log.info(
-        f"Indexed {idx} entities",
-        added=ops["ADD"],
-        modified=ops["MOD"],
-        deleted=ops["DEL"],
-    )
 
 
 async def get_index_version(provider: SearchProvider, dataset: Dataset) -> str | None:
@@ -140,26 +107,7 @@ async def index_entities(
         )
 
     try:
-        docs = iter_entity_docs(updater, next_index)
-
-        # Little wrapper to refresh the lock every now and then
-        async def refresh_lock_iterator(
-            it: AsyncIterable[dict[str, Any]],
-        ) -> AsyncIterable[dict[str, Any]]:
-            idx = 0
-            async for item in it:
-                idx += 1
-                # Refresh the lock every 50,000 documents. Should be enough not to
-                # lose the lock, expiration time is lock.LOCK_EXPIRATION_TIME (currently 10 minutes)
-                if idx % 50000 == 0:
-                    lock_refreshed = await refresh_lock(provider, lock_session)
-                    if not lock_refreshed:
-                        raise RuntimeError(
-                            "Failed to refresh re-index lock, aborting re-index"
-                        )
-                yield item
-
-        await provider.bulk_index(refresh_lock_iterator(docs))
+        await write_entities(provider, updater, next_index, lock_session)
         await audit_log.log_audit_message(
             provider,
             AuditLogEventType.REINDEX_COMPLETED,

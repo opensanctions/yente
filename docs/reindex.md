@@ -9,6 +9,7 @@ You can change this behavior using the following configuration options:
 | `YENTE_MANIFEST`   | `/app/manifests/default.yml`   | Specifies the path of the manifest that defines the datasets exposed by the service. This is used to [add extra datasets to the service](datasets.md) or to define custom scopes for entity screening.   |
 | `YENTE_CRONTAB`   | `0 * * * *`   | Gives the frequency at which new data will be indexed as a [crontab](https://crontab.guru/).   |
 | `YENTE_AUTO_REINDEX`   | `true`   | Can be set to ``false`` to disable automatic data updates. Data will only be refreshed and re-indexed when running ``yente reindex``.   |
+| `YENTE_INDEX_WORKERS`   | `1`   | How many processes prepare entities for indexing. More workers make indexing faster, but use more CPU cores and memory.   |
 
 ## Re-indexing in deployments with multiple yente instances.
 
