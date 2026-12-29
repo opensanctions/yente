@@ -1,7 +1,6 @@
-import time
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.models import Example
 from followthemoney import model
@@ -40,9 +39,8 @@ from yente.routers.util import ProviderDep, find_algorithm
 from yente.scoring import score_results
 from yente.search.indexed_catalog import (
     SEARCHED_INDICES_AGGREGATION,
-    AmbiguousDatasetsError,
-    DatasetsNotIndexedError,
     IndexedCatalog,
+    check_alias_unchanged,
     get_indexed_catalog,
     searched_indices,
 )
@@ -54,11 +52,7 @@ router = APIRouter(prefix="/v2")
 
 # How many times a search is repeated when an index joins the alias while a
 # request is served, before the request fails.
-MAX_SEARCH_REPEATS = 2
-
-# How old the indexed catalog must be before a query selecting datasets not
-# indexed yet rebuilds it, to check whether they've been indexed since.
-NOT_INDEXED_REBUILD_SECONDS = 5
+MAX_SEARCH_REPEATS = 1
 
 QUERY_PERSON = {
     "schema": "Person",
@@ -222,8 +216,6 @@ def resolve_datasets(
             input=query,
         )
         raise RequestValidationError([error])
-    except (AmbiguousDatasetsError, DatasetsNotIndexedError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
 
 
 async def resolve_indexed_datasets(
@@ -234,18 +226,11 @@ async def resolve_indexed_datasets(
     """The indexed catalog and the names of the leaf datasets a query selects
     in it, by index."""
     indexed = await get_indexed_catalog(provider, outdated)
-    # A query selecting datasets not indexed yet fails before it searches, so
-    # it can't find that an index containing them has since joined the alias.
-    # The catalog is rebuilt instead, at most every NOT_INDEXED_REBUILD_SECONDS
-    # while the datasets aren't indexed.
-    age = time.monotonic() - indexed.built_at
-    if indexed.awaits_indexing and age > NOT_INDEXED_REBUILD_SECONDS:
-        try:
-            indexed.resolve(query)
-        except DatasetsNotIndexedError:
-            indexed = await get_indexed_catalog(provider, outdated=indexed)
-        except (InvalidDatasetQuery, AmbiguousDatasetsError):
-            pass
+    # A query naming a dataset the catalog doesn't have fails before it
+    # searches, so it can't find that an index containing the dataset has
+    # since joined the alias. The alias is checked instead.
+    if indexed.missing(query):
+        indexed = await check_alias_unchanged(provider, indexed)
     return indexed, resolve_datasets(indexed, query)
 
 
@@ -305,8 +290,7 @@ def check_matcher_options(
         503: {
             "model": ErrorResponse,
             "description": "Temporarily unavailable, e.g. while the indexes "
-            "change, or before the datasets the query needs are indexed. The "
-            "request can be retried.",
+            "change. The request can be retried.",
         },
     },
 )
@@ -448,14 +432,10 @@ async def match(
             aggregations=SEARCHED_INDICES_AGGREGATION,
         )
         searched = searched_indices(search_result)
-        # indexed.describes doesn't consider indexes the search didn't list a trigger
-        # to invalidate the indexed catalog. The search doesn't list empty indexes.
-        # This means we detect and refresh an invalid catalog immediately if a new
-        # index shows up, but we only detect the removal of an index, i.e. removal of
-        # a loaded scope, the next time the available catalog is refreshed.
-        # This is a trade-off between polling the alias on every request, adding
-        # match latency, and detecting the normal case of an index update as part of
-        # a candidate search when multiple yente processes use the same elasticsearch.
+        # See plans/adr/0002-detect-stale-indexed-catalog-from-search.md.
+        # The search doesn't list empty indexes, so an index the search didn't
+        # list doesn't make the catalog outdated, and the removal of an index
+        # is only noticed when the catalog is next rebuilt.
         if indexed.describes(searched):
             break
         log.info(

@@ -15,17 +15,23 @@ Feature: Matching keeps up with reindexing by another instance
     Then the response contains matches from "beta"
     And the response "searched" lists "beta"
 
-  Scenario: The request fails if the indexes keep changing
-    Given every search runs against an index the indexed catalog doesn't describe
+  Scenario: The request fails if the indexes change again
+    Given each search runs against an index the indexed catalog doesn't describe
     When I match
-    Then the search is repeated at most 2 times
+    Then the search is repeated once
     And the response status is 503
     And the response doesn't contain results from the wrong catalog
 
-  Scenario: Concurrent requests rebuild an outdated catalog once
-    Given two requests find the same indexed catalog outdated
-    When both rebuild it
-    Then the alias is listed and the snapshots read only once
+  Scenario: A missing dataset triggers checking whether the indexed catalog needs rebuilding
+    Given the indexed catalog was built before the "beta" index joined the alias
+    When I match with the dataset query "beta"
+    Then the search is filtered by the datasets of "beta"
+
+  Scenario: A missing dataset is rejected if the indexes haven't changed
+    Given the indexes behind the alias haven't changed since the indexed catalog was built
+    When I match with the dataset query "nope"
+    Then the response status is 422
+    And the indexed catalog isn't rebuilt
 
   Scenario: The indexed catalog follows the available catalog
     Given the available catalog has been refreshed

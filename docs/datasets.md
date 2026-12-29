@@ -91,7 +91,7 @@ datasets:
 
 Other datasets in a catalog the manifest lists can't be queried, and a query for them gets a 422 response. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded.
 
-A query that needs a dataset the manifest loads but that hasn't been indexed yet gets a 503 response, and can be retried. That's the case for every dataset of a scope that has no index yet, for example right after yente is first started or a scope was added to the manifest, however the query selects it. A dataset added to a loaded scope since the scope's index was built only gets a 503 when the query names it: until the scope is indexed again, collections and tags select its datasets as they were indexed.
+A dataset can only be queried once it's indexed. Until then, a query naming it gets a 422 response, for example right after yente is first started, a scope was added to the manifest, or a dataset was added to a loaded scope since the scope's index was built. Collections and tags select only the datasets that are indexed, as they were indexed.
 
 A `/v2/match` response lists the data its results come from in `searched`: each loaded scope in whose index the query selected datasets, with the version it was indexed at, and each collection from the manifest's `datasets` section that the query names, with the version the manifest gives it, if any.
 

@@ -593,13 +593,11 @@ async def match_v2_without_snapshots(match_v2_dataset, search_provider: SearchPr
 def test_dataset_query_without_snapshots():
     with capture_logs() as logs:
         resp = post({"query": QUERY_PERSON, "filters": {"datasets": ["alpha"]}})
-    assert resp.status_code == 503
-    assert resp.json()["detail"] == "Datasets are not indexed yet: alpha"
+    assert resp.status_code == 422
+    [error] = resp.json()["detail"]
+    assert error["msg"] == "Unknown dataset: 'alpha'"
     events = [log["event"] for log in logs]
     assert "Index has no scope snapshot" in events
-    resp = post({"query": QUERY_PERSON})
-    assert resp.status_code == 503
-    assert resp.json()["detail"] == "Datasets are not indexed yet: alpha, beta"
 
 
 @pytest_asyncio.fixture
@@ -617,22 +615,21 @@ async def outdated_indexed_catalog(
 
 
 @pytest.mark.usefixtures("outdated_indexed_catalog")
-def test_dataset_not_indexed_in_recent_catalog():
-    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "beta"}})
-    assert resp.status_code == 503
-    assert resp.json()["detail"] == "Datasets are not indexed yet: beta"
-
-
-def test_dataset_not_indexed_in_older_catalog_rebuilds_it(
-    outdated_indexed_catalog: IndexedCatalog,
-):
-    age = yente.routers.match.v2.NOT_INDEXED_REBUILD_SECONDS + 1
-    outdated_indexed_catalog.built_at -= age
+def test_missing_dataset_rebuilds_catalog_when_alias_changed():
     with capture_logs() as logs:
-        ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
-    assert sorted(ids) == ["alpha-person", "beta-person"]
+        ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "beta"}})
+    assert ids == ["beta-person"]
     events = [log["event"] for log in logs]
     assert "Search ran against indexes not in the indexed catalog" not in events
+
+
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_missing_dataset_keeps_catalog_when_alias_unchanged():
+    assert post({"query": QUERY_PERSON}).status_code == 200
+    built = yente.search.indexed_catalog._indexed_catalog
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "nope"}})
+    assert resp.status_code == 422
+    assert yente.search.indexed_catalog._indexed_catalog is built
 
 
 @pytest.mark.usefixtures("outdated_indexed_catalog")
@@ -651,9 +648,12 @@ def test_request_fails_while_indexes_keep_changing(
         return outdated_indexed_catalog
 
     monkeypatch.setattr(yente.routers.match.v2, "get_indexed_catalog", get_outdated)
-    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
+    with capture_logs() as logs:
+        resp = post({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
     assert resp.status_code == 503
     assert resp.json()["detail"] == "The indexes changed while the request was served."
+    events = [log["event"] for log in logs]
+    assert events.count("Search ran against indexes not in the indexed catalog") == 2
 
 
 @pytest_asyncio.fixture
@@ -817,21 +817,19 @@ async def ambiguous_indexed_catalog(
     match_v2_dataset, monkeypatch, search_provider: SearchProvider
 ):
     """An indexed catalog in which alpha is in the snapshots of two indexes."""
-    indices = await search_provider.get_alias_indices(settings.ENTITY_INDEX)
+    indices = sorted(await search_provider.get_alias_indices(settings.ENTITY_INDEX))
+    snapshots = await get_snapshots(search_provider, indices)
     [alpha_index] = [index for index in indices if "-alpha-" in index]
-    snapshot = (await get_snapshots(search_provider, [alpha_index]))[alpha_index]
-    copy = snapshot.model_copy(update={"index": f"{alpha_index}-copy"})
+    [beta_index] = [index for index in indices if "-beta-" in index]
+    alpha, beta = snapshots[alpha_index], snapshots[beta_index]
+    datasets = [*beta.catalog["datasets"], *alpha.catalog["datasets"]]
+    beta = beta.model_copy(update={"catalog": {"datasets": datasets}})
     available = await yente.data.get_available_catalog()
-    ambiguous = IndexedCatalog((alpha_index, copy.index), available, [snapshot, copy])
-
-    async def get_ambiguous(*args: Any) -> IndexedCatalog:
-        return ambiguous
-
-    monkeypatch.setattr(yente.routers.match.v2, "get_indexed_catalog", get_ambiguous)
+    ambiguous = IndexedCatalog(tuple(indices), available, [alpha, beta])
+    monkeypatch.setattr(yente.search.indexed_catalog, "_indexed_catalog", ambiguous)
 
 
 @pytest.mark.usefixtures("ambiguous_indexed_catalog")
 def test_dataset_in_more_than_one_index():
-    resp = post({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
-    assert resp.status_code == 503
-    assert resp.json()["detail"] == "Datasets are in more than one index: alpha"
+    ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "alpha"}})
+    assert ids == ["alpha-person"]

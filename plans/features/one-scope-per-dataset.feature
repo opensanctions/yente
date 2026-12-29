@@ -52,7 +52,7 @@ Feature: A dataset is only ever indexed in one scope
   Scenario: Moving a dataset to another scope in two deploys
     Given the indexed catalog has "us_ofac" in the "sanctions" index
     When the manifest is deployed without "sanctions"
-    And the index update deletes the "sanctions" index and its snapshot
+    And the index update deletes the "sanctions" index
     And the manifest is then deployed loading "default"
     Then the manifest is accepted
     And "default" is indexed
@@ -72,31 +72,11 @@ Feature: A dataset is only ever indexed in one scope
     Given two yente instances share the search backend
     And one loads "sanctions" and the other loads "default"
     When both run an index update
-    Then the check runs inside the indexing lock, against an indexed catalog built from the alias
-    And only the first instance indexes its scope
+    Then only the first instance indexes its scope
     And the second instance's manifest is rejected
 
-  Scenario: An index without a snapshot is checked by its index name
-    Given an index built before scope snapshots, for the scope "sanctions"
-    And the manifest changes from loading "sanctions" to loading "default"
-    When the available catalog is refreshed
-    Then the manifest is rejected
-
-  Scenario: A dataset in more than one snapshot is an invariant violation
+  Scenario: A dataset in more than one snapshot is logged as an error
     Given the snapshots of two indexes behind the alias both contain "us_ofac"
     When the indexed catalog is built
     Then an error is logged
-    When I match with a dataset query that selects "us_ofac"
-    Then the response status is 503
-
-  Scenario: Datasets under a collection in more than one snapshot are ambiguous
-    Given the snapshots of two indexes behind the alias both contain "sanctions"
-    And one has "gb_hmt" under "sanctions", and the other "eu_fsf"
-    When I match with the dataset query "gb_hmt"
-    Then the response status is 503
-
-  Scenario: Datasets in one snapshot beside ambiguous ones can be queried
-    Given the snapshots of two indexes behind the alias both contain "us_ofac"
-    And only one contains "interpol"
-    When I match with the dataset query "interpol"
-    Then the search is filtered by "interpol"
+    And the first index's snapshot defines "us_ofac"

@@ -1,6 +1,7 @@
 Feature: /v2/match dataset queries are resolved against the indexed scopes
   The datasets /v2/match can query are those the indexes behind the alias
-  contain, not those of the available catalog.
+  contain, not those of the available catalog. A dataset the manifest loads
+  can't be queried until it's indexed.
 
   Background:
     Given a remote catalog with "default" containing "sanctions" and "ru_cbr_banks"
@@ -43,15 +44,23 @@ Feature: /v2/match dataset queries are resolved against the indexed scopes
     And the error says the dataset is unknown
 
     Examples:
-      | query          | reason                                         |
-      | "default"      | in the remote catalog, but not a loaded scope  |
-      | "ru_cbr_banks" | in the remote catalog, outside the loaded scope |
-      | "nope"         | not in any catalog                             |
+      | query           | reason                                          |
+      | "default"       | in the remote catalog, but not a loaded scope   |
+      | "ru_cbr_banks"  | in the remote catalog, outside the loaded scope |
+      | "nope"          | not in any catalog                              |
+      | "eu_fsf"        | added to the loaded scope since it was indexed  |
+      | "offshoreleaks" | defined in the manifest, but not indexed yet    |
 
-  Scenario: An index without a snapshot doesn't make its datasets queryable
+  Scenario: A query that selects nothing indexed has no results
+    Given only the "blocklist" scope is indexed
+    When I match with the dataset query "#list.sanction"
+    Then the response has no results
+    And the response "searched" is empty
+
+  Scenario: An index without a snapshot serves no datasets
     Given the "sanctions" index has no scope snapshot
     When I match with the dataset query "sanctions"
-    Then the response status is 503
+    Then the response status is 422
     And a warning is logged that the index has no scope snapshot
     And there is no fallback to the available catalog
 

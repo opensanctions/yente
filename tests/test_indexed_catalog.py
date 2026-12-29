@@ -6,18 +6,13 @@ import pytest
 import pytest_asyncio
 import yaml
 from followthemoney.exc import InvalidDatasetQuery
+from structlog.testing import capture_logs
 
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
 from yente.exc import YenteConfigError
-from yente.search.indexed_catalog import (
-    AmbiguousDatasetsError,
-    DatasetsNotIndexedError,
-    IndexedCatalog,
-    check_scopes_unchanged,
-)
+from yente.search.indexed_catalog import IndexedCatalog, check_scopes_unchanged
 from yente.search.scope_snapshot import ScopeSnapshot
-from yente.search.versions import build_index_name
 
 
 def entities_url(name: str) -> str:
@@ -146,6 +141,7 @@ def test_resolve(catalogs: Catalogs, query, expected):
         pytest.param("default", id="scope-not-loaded"),
         pytest.param("ru_cbr_banks", id="outside-loaded-scope"),
         pytest.param("nope", id="unknown"),
+        pytest.param("eu_fsf", id="added-since-indexing"),
     ],
 )
 def test_not_queryable(catalogs: Catalogs, name):
@@ -164,20 +160,6 @@ def test_index_outside_manifest(catalogs: Catalogs):
 
 
 @pytest.mark.parametrize(
-    "query,names",
-    [
-        pytest.param("eu_fsf", {"eu_fsf"}, id="named"),
-        pytest.param({"and": ["full", "eu_fsf"]}, {"eu_fsf"}, id="named-in-and"),
-        pytest.param({"not": "eu_fsf"}, {"eu_fsf"}, id="named-in-not"),
-    ],
-)
-def test_dataset_added_since_indexing(catalogs: Catalogs, query, names):
-    with pytest.raises(DatasetsNotIndexedError) as exc:
-        catalogs.build().resolve(query)
-    assert exc.value.names == names
-
-
-@pytest.mark.parametrize(
     "query,expected",
     [
         pytest.param("sanctions", {"us_ofac", "gb_hmt"}, id="collection"),
@@ -185,55 +167,38 @@ def test_dataset_added_since_indexing(catalogs: Catalogs, query, names):
     ],
 )
 def test_scope_served_as_indexed(catalogs: Catalogs, query, expected):
-    """A dataset added to an indexed scope is only not indexed yet when it's
-    named: the scope is served as it was indexed."""
+    """A dataset added to an indexed scope since isn't selected: the scope is
+    served as it was indexed."""
     assert catalogs.build().resolve(query) == {"idx-sanctions": expected}
 
 
-@pytest.mark.parametrize(
-    "query,names",
-    [
-        pytest.param("sanctions", {"us_ofac", "eu_fsf"}, id="scope"),
-        pytest.param("eu_fsf", {"eu_fsf"}, id="dataset"),
-        pytest.param("#list.sanction", {"us_ofac", "eu_fsf"}, id="tag"),
-        pytest.param(
-            "full", {"us_ofac", "eu_fsf", "offshoreleaks"}, id="manifest-collection"
-        ),
-    ],
-)
-def test_scope_not_indexed(catalogs: Catalogs, query, names):
-    with pytest.raises(DatasetsNotIndexedError) as exc:
-        catalogs.build(["blocklist"]).resolve(query)
-    assert exc.value.names == names
-
-
-def test_only_scopes_a_query_needs(catalogs: Catalogs):
+def test_scope_not_indexed(catalogs: Catalogs):
     indexed = catalogs.build(["blocklist"])
-    assert indexed.resolve("blocklist") == {"idx-blocklist": {"blocklist"}}
+    with pytest.raises(InvalidDatasetQuery, match="sanctions"):
+        indexed.resolve("sanctions")
+    assert indexed.resolve("#list.sanction") == {}
+    assert indexed.resolve("full") == {"idx-blocklist": {"blocklist"}}
 
 
 def test_no_indexes(catalogs: Catalogs):
     indexed = catalogs.build([])
-    assert indexed.awaits_indexing
-    with pytest.raises(DatasetsNotIndexedError):
-        indexed.resolve("full")
+    assert indexed.resolve("full") == {}
     with pytest.raises(InvalidDatasetQuery, match="nope"):
         indexed.resolve("nope")
 
 
-def test_all_indexed(catalogs: Catalogs):
-    """Indexed as the available catalog describes the scopes."""
-    indexed = IndexedCatalog(
-        tuple(f"idx-{scope}" for scope in SCOPES),
-        catalogs.available,
-        [
-            ScopeSnapshot.from_dataset(
-                f"idx-{scope}", catalogs.available.require(scope)
-            )
-            for scope in SCOPES
-        ],
-    )
-    assert not indexed.awaits_indexing
+@pytest.mark.parametrize(
+    "query,missing",
+    [
+        pytest.param("eu_fsf", {"eu_fsf"}, id="dataset"),
+        pytest.param({"and": ["full", {"not": "nope"}]}, {"nope"}, id="nested"),
+        pytest.param("sanctions", set(), id="indexed"),
+        pytest.param("full", set(), id="manifest-collection"),
+        pytest.param("#nope", set(), id="tag"),
+    ],
+)
+def test_missing(catalogs: Catalogs, query, missing):
+    assert catalogs.build().missing(query) == missing
 
 
 def test_describes(catalogs: Catalogs):
@@ -278,23 +243,18 @@ def overlapping(catalogs: Catalogs) -> IndexedCatalog:
     return IndexedCatalog(indices, catalogs.available, [default, sanctions])
 
 
-@pytest.mark.parametrize(
-    "query,ambiguous",
-    [
-        pytest.param("us_ofac", {"us_ofac"}, id="leaf-in-both"),
-        pytest.param("gb_hmt", {"gb_hmt"}, id="under-collection-in-both"),
-        pytest.param("eu_fsf", {"eu_fsf"}, id="under-other-definition"),
-        pytest.param("default", {"us_ofac", "gb_hmt"}, id="collection-over-ambiguous"),
-    ],
-)
-def test_datasets_in_more_than_one_index(catalogs: Catalogs, query, ambiguous):
-    with pytest.raises(AmbiguousDatasetsError) as exc:
-        overlapping(catalogs).resolve(query)
-    assert exc.value.names == ambiguous
-
-
-def test_datasets_in_one_index_beside_ambiguous_ones(catalogs: Catalogs):
-    assert overlapping(catalogs).resolve("interpol") == {"idx-default": {"interpol"}}
+def test_datasets_in_more_than_one_index(catalogs: Catalogs):
+    """The first snapshot defines a dataset in more than one."""
+    with capture_logs() as logs:
+        indexed = overlapping(catalogs)
+    [error] = [log for log in logs if log["log_level"] == "error"]
+    assert error["event"] == "Datasets are in more than one index"
+    assert error["datasets"] == ["sanctions", "us_ofac"]
+    assert indexed.resolve("sanctions") == {
+        "idx-default": {"us_ofac", "gb_hmt"},
+        "idx-sanctions": {"us_ofac"},
+    }
+    assert indexed.resolve("interpol") == {"idx-default": {"interpol"}}
 
 
 def catalog_loading(*scopes: dict) -> Catalog:
@@ -337,15 +297,6 @@ def test_dataset_moving_scope_rejected():
     catalog = catalog_loading({**SANCTIONS, "load": False}, DEFAULT)
     with pytest.raises(YenteConfigError, match="indexed in the scope 'sanctions'"):
         check_scopes_unchanged(indexed_sanctions(catalog), catalog)
-
-
-def test_dataset_moving_scope_from_index_without_snapshot():
-    """Of an index without a snapshot, only its scope is known."""
-    catalog = catalog_loading({**SANCTIONS, "load": False}, DEFAULT)
-    index = build_index_name("sanctions", "20261217000000")
-    indexed = IndexedCatalog((index,), catalog, [])
-    with pytest.raises(YenteConfigError, match="indexed in the scope 'sanctions'"):
-        check_scopes_unchanged(indexed, catalog)
 
 
 def searched(indexed: IndexedCatalog, query) -> list[tuple[str, str | None]]:
