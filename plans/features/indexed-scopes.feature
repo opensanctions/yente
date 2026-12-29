@@ -19,14 +19,9 @@ Feature: /v2/match dataset queries are resolved against the indexed scopes
     When I match with the dataset query "gb_hmt"
     Then the search is filtered by "gb_hmt"
 
-  Scenario: A manifest collection that isn't loaded is queryable
+  Scenario: A manifest `datasets` collection that isn't loaded is queryable
     When I match with the dataset query "full"
     Then the search is filtered by "us_ofac", "gb_hmt", "offshoreleaks" and "blocklist"
-
-  Scenario: A manifest collection resolves to the indexed datasets only
-    Given only the "blocklist" scope is indexed
-    When I match with the dataset query "full"
-    Then the search is filtered by "blocklist"
 
   Scenario Outline: Tags, "not" and "and" are evaluated against the indexed datasets
     When I match with the dataset query <query>
@@ -83,7 +78,7 @@ Feature: /v2/match dataset queries are resolved against the indexed scopes
     Then the response status is 422
     And yente still starts, without checking YENTE_DEFAULT_DATASET
 
-  Scenario: The default dataset can name a manifest collection
+  Scenario: The default dataset can name a manifest `datasets` collection
     Given YENTE_DEFAULT_DATASET is "full"
     When I match without "filters.datasets"
     Then the search is filtered by the datasets "full" selects

@@ -16,7 +16,7 @@ Feature: Reporting which data was searched
     And "offshoreleaks" is indexed at version "20261201000000"
     And "blocklist" is indexed at version "20261210093000"
 
-  Scenario: The response lists the scopes and manifest collections searched
+  Scenario: The response lists the scopes and manifest `datasets` collections searched
     When I match with the dataset query "full"
     Then the response "searched" is:
       | name          | version        |
@@ -25,12 +25,12 @@ Feature: Reporting which data was searched
       | offshoreleaks | 20261201000000 |
       | sanctions     | 20261216120000 |
 
-  Scenario: A manifest collection without a version is listed without one
+  Scenario: A manifest `datasets` collection without a version is listed without one
     Given the manifest gives "full" no version
     When I match with the dataset query "full"
     Then the response "searched" lists "full" with the version null
 
-  Scenario: A manifest collection is only listed when the query names it
+  Scenario: A manifest `datasets` collection is only listed when the query names it
     When I match with the dataset query "offshoreleaks"
     Then the response "searched" doesn't list "full"
 

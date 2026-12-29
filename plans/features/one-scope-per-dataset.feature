@@ -29,11 +29,13 @@ Feature: A dataset is only ever indexed in one scope
     Then the manifest is accepted
     And only "offline" is indexed
 
-  Scenario: A manifest collection over loaded scopes is accepted
+  Scenario: A manifest `datasets` collection over loaded scopes is accepted
     Given a manifest that loads "sanctions" and "offshoreleaks"
     And defines the collection "full" over both, which isn't loaded itself
     When the available catalog is refreshed
     Then the manifest is accepted
+    And "full" has no index of its own
+    And each dataset is indexed only in "sanctions" or "offshoreleaks"
 
   Scenario: Moving a dataset to another scope in one step is rejected
     Given the indexed catalog has "us_ofac" in the "sanctions" index
