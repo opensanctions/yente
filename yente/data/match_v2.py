@@ -177,6 +177,11 @@ class EntityMatchQuery(BaseModel):
     filters: Filters = Field(default=Filters())
 
 
+class SearchedDataset(BaseModel):
+    name: str
+    version: str | None
+
+
 class EntityMatches(BaseModel):
     # Only matches are returned, so results don't say whether they're a match.
     # Pydantic serializes the ScoredEntityResponse results by this declared
@@ -190,5 +195,13 @@ class EntityMatches(BaseModel):
         description=(
             "The query entity property values that were dropped because "
             "`invalid_values` is `drop`."
+        ),
+    )
+    searched: list[SearchedDataset] = Field(
+        description=(
+            "The data the results come from: each loaded scope in whose index "
+            "the query selected datasets, with the version it was indexed at, "
+            "and each collection from the manifest's `datasets` section that "
+            "the query names, with the version the manifest gives it."
         ),
     )

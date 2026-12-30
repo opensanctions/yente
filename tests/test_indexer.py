@@ -10,7 +10,7 @@ from tests.conftest import (
     patch_yente_catalog,
 )
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.manifest import Manifest
 from yente.data.metrics import update_dataset_version_metric
 from yente.provider import SearchProvider
@@ -77,12 +77,12 @@ async def test_index_entities_writes_last_export_to_metadata(
 ):
     """index_entities should write dataset.model.last_export into the index
     `_meta` so it survives the load and can be read back."""
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     dataset = catalog.require("zala")
     assert dataset.model.version is not None
     index = build_index_name(dataset.name, dataset.model.version)
-    metadata = await search_provider.get_index_metadata(index)
-    assert metadata.get("last_export") == dataset.model.last_export.isoformat()
+    metadata = await search_provider.get_index_metadata(index, "last_export")
+    assert metadata == {index: dataset.model.last_export.isoformat()}
 
 
 @pytest.mark.asyncio

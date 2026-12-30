@@ -9,7 +9,7 @@ from followthemoney.types import registry
 from starlette.datastructures import URL
 
 from yente import settings
-from yente.data import get_catalog
+from yente.data import get_available_catalog
 from yente.data.common import (
     AdjacentResultsResponse,
     EntityAdjacentResponse,
@@ -153,7 +153,7 @@ async def search(
     """
     limit, offset = limit_window(limit, offset)
     ds = await get_dataset(dataset)
-    catalog = await get_catalog()
+    catalog = await get_available_catalog()
     schema_obj = model.get(schema)
     if schema_obj is None:
         raise HTTPException(400, detail="Invalid schema")

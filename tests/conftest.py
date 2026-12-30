@@ -43,12 +43,12 @@ metrics.set_meter_provider(MeterProvider(metric_readers=[metric_reader]))
 
 @asynccontextmanager
 async def patch_yente_catalog(manifest: Manifest):
-    old_catalog = yente.data._catalog
-    yente.data._catalog = await Catalog.load(manifest)
+    old_catalog = yente.data._available_catalog
+    yente.data._available_catalog = await Catalog.load(manifest)
     try:
         yield
     finally:
-        yente.data._catalog = old_catalog
+        yente.data._available_catalog = old_catalog
 
 
 run_id = uuid4().hex
@@ -56,7 +56,7 @@ settings.TESTING = True
 FIXTURES_PATH = Path(__file__).parent / "fixtures"
 VERSIONS_PATH = FIXTURES_PATH / "versions.json"
 
-# If we ever hit get_catalog, which reads settings.MANIFEST, we will crash. Instead, tests that don't explicitly declare
+# If we ever hit get_available_catalog, which reads settings.MANIFEST, we will crash. Instead, tests that don't explicitly declare
 # what test data fixture they want will end up using `empty_catalog`.
 settings.MANIFEST = None
 # Used as a prefix for all indices created during a single test run, used in

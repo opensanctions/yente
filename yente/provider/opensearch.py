@@ -226,15 +226,17 @@ class OpenSearchProvider(SearchProvider):
             raise SearchProviderError(f"Could not set index metadata: {te}") from te
 
     @traced
-    async def get_index_metadata(self, index: str) -> dict[str, Any]:
+    async def get_index_metadata(self, index: str, key: str) -> dict[str, Any]:
         try:
-            response = await self.client.indices.get_mapping(index=index)
+            response = await self.client.indices.get_mapping(
+                index=index,
+                filter_path=f"*.mappings._meta.{key}",
+                ignore_unavailable=True,
+            )
         except (NotFoundError, TransportError) as exc:
             raise SearchProviderError(f"Could not get index metadata: {exc}") from exc
-        index_block = response.get(index, {})
-        mappings = index_block.get("mappings", {})
-        meta = mappings.get("_meta", {})
-        return cast(dict[str, Any], meta)
+        body = cast(dict[str, Any], response)
+        return {name: block["mappings"]["_meta"][key] for name, block in body.items()}
 
     @traced
     async def delete_index(self, index: str) -> None:

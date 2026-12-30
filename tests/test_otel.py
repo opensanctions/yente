@@ -23,6 +23,8 @@ async def test_search_provider_creates_spans(search_provider, span_exporter):
     """Verify that SearchProvider operations produce OTEL spans."""
     from yente import settings
 
+    # Drop the spans of the indexing done by the dataset fixture.
+    span_exporter.clear()
     result = await search_provider.search(
         index=settings.ENTITY_INDEX,
         query={"match_all": {}},

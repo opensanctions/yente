@@ -79,6 +79,34 @@ datasets:
       - sanctions
 ```
 
+### Querying datasets
+
+`/v2/match` can query the datasets as they were when their index was built:
+
+* the scopes the manifest loads, like `sanctions` above, and the datasets they contain,
+* the datasets defined in the manifest's `datasets` section, like `offshoreleaks` and `blocklist` above,
+* collections defined in the manifest's `datasets` section, like `full` above.
+
+Other datasets in a catalog the manifest lists can't be queried, and a query for them gets a 422 response. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded.
+
+A dataset can only be queried once it's indexed. Until then, a query naming it gets a 422 response, for example right after yente is first started, a scope was added to the manifest, or a dataset was added to a loaded scope since the scope's index was built. Tags and the collections of a catalog, like `sanctions`, select the datasets that are indexed, as they were indexed.
+
+A collection defined in the manifest's `datasets` section without being loaded itself, like `full` above, may only include datasets that the loaded scopes index, or other such collections. Otherwise, yente rejects the manifest. A query that names such a collection before every dataset it includes is indexed gets a 503 response, and can be retried.
+
+A `/v2/match` response lists the data its results come from in `searched`: each loaded scope in whose index the query selected datasets, with the version it was indexed at, and each collection from the manifest's `datasets` section that the query names, with the version the manifest gives it, if any.
+
+`/v2/match` uses the dataset query in `YENTE_DEFAULT_DATASET` when a request doesn't give one. It defaults to `default`, so with a manifest like the one above, set it to a dataset that can be queried, like `full`. Otherwise, requests that don't give a dataset query fail.
+
+### Dataset versions
+
+yente re-indexes a dataset when its version is newer than the version in the index. The version is also part of the index name. When a dataset gives no `version`, yente generates one when it loads the manifest, as a timestamp like `20220419103000`, from the first of these that is available:
+
+1. the dataset's `last_export`,
+2. for a `path` or `file://` URL, the file's modification time,
+3. the time the yente process started.
+
+So a dataset fetched from a URL without a `version` or `last_export`, like Example A above, is re-indexed only when yente starts. Its version changes with every new process, even if the data hasn't changed. When `yente reindex` is run as a scheduled job, each run is a new process, so such a dataset is fully re-indexed on every run. Give such a dataset a `version` that changes with its data, or load it via a catalog that does.
+
 ### Learn more
 
 * [FollowTheMoney documentation](https://followthemoney.tech/)

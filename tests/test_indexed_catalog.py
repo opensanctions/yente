@@ -1,0 +1,332 @@
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+import yaml
+from followthemoney.exc import InvalidDatasetQuery
+from structlog.testing import capture_logs
+
+from yente.data.dataset import Dataset
+from yente.data.manifest import Catalog, Manifest
+from yente.search.indexed_catalog import (
+    DatasetsNotIndexedError,
+    IndexedCatalog,
+)
+from yente.search.scope_snapshot import ScopeSnapshot
+
+
+def entities_url(name: str) -> str:
+    return f"https://data.example.com/{name}/entities.ftm.json"
+
+
+async def load_catalog(
+    tmp_path: Path, sanctions_children: list[str], sanctions_version: str
+) -> Catalog:
+    """A manifest like the custom datasets example in the docs: the sanctions
+    scope of a remote catalog that also has default, two datasets defined in
+    the manifest at fixed versions, and the manifest collection full over all
+    three."""
+    leaves = [*sanctions_children, "ru_cbr_banks"]
+    remote = {
+        "datasets": [
+            {"name": "default", "children": ["sanctions", "ru_cbr_banks"]},
+            {
+                "name": "sanctions",
+                "children": sanctions_children,
+                "version": sanctions_version,
+            },
+            *({"name": name, "tags": ["list.sanction"]} for name in leaves),
+        ]
+    }
+    for ds in remote["datasets"]:
+        ds["entities_url"] = entities_url(ds["name"])
+    path = tmp_path / f"catalog-{'-'.join(sanctions_children)}.yml"
+    path.write_text(yaml.safe_dump(remote))
+    manifest = Manifest.model_validate(
+        {
+            "catalogs": [{"url": path.as_uri(), "scope": "sanctions"}],
+            "datasets": [
+                {
+                    "name": "offshoreleaks",
+                    "entities_url": entities_url("offshoreleaks"),
+                    "version": "20261201000000",
+                },
+                {
+                    "name": "blocklist",
+                    "tags": ["list.internal"],
+                    "entities_url": entities_url("blocklist"),
+                    "version": "20261210093000",
+                },
+                {
+                    "name": "full",
+                    "children": ["offshoreleaks", "blocklist", "sanctions"],
+                    "version": "3",
+                },
+            ],
+        }
+    )
+    return await Catalog.load(manifest)
+
+
+SCOPES = ["sanctions", "offshoreleaks", "blocklist"]
+
+
+class Catalogs:
+    def __init__(self, indexed: Catalog, available: Catalog):
+        # As when the indexes were built.
+        self.indexed = indexed
+        # Refreshed since: gb_hmt was removed from sanctions and eu_fsf added.
+        self.available = available
+
+    def build(
+        self, scopes: list[str] = SCOPES, extra: Sequence[ScopeSnapshot] = ()
+    ) -> IndexedCatalog:
+        snapshots = [
+            ScopeSnapshot.from_dataset(f"idx-{scope}", self.indexed.require(scope))
+            for scope in scopes
+        ] + list(extra)
+        indices = tuple(s.index for s in snapshots)
+        return IndexedCatalog(indices, self.available, snapshots)
+
+
+@pytest_asyncio.fixture
+async def catalogs(tmp_path: Path) -> Catalogs:
+    return Catalogs(
+        await load_catalog(tmp_path, ["us_ofac", "gb_hmt"], "20261216120000"),
+        await load_catalog(tmp_path, ["us_ofac", "eu_fsf"], "20261217060000"),
+    )
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        pytest.param(
+            "full",
+            {
+                "idx-sanctions": {"us_ofac", "gb_hmt"},
+                "idx-offshoreleaks": {"offshoreleaks"},
+                "idx-blocklist": {"blocklist"},
+            },
+            id="manifest-collection",
+        ),
+        pytest.param(
+            "sanctions", {"idx-sanctions": {"us_ofac", "gb_hmt"}}, id="indexed-scope"
+        ),
+        pytest.param("gb_hmt", {"idx-sanctions": {"gb_hmt"}}, id="removed-since"),
+        pytest.param(
+            "#list.sanction", {"idx-sanctions": {"us_ofac", "gb_hmt"}}, id="tag"
+        ),
+        pytest.param(
+            {"not": "sanctions"},
+            {"idx-offshoreleaks": {"offshoreleaks"}, "idx-blocklist": {"blocklist"}},
+            id="not",
+        ),
+        pytest.param(
+            {"and": ["full", {"not": "#list.internal"}]},
+            {
+                "idx-sanctions": {"us_ofac", "gb_hmt"},
+                "idx-offshoreleaks": {"offshoreleaks"},
+            },
+            id="and",
+        ),
+    ],
+)
+def test_resolve(catalogs: Catalogs, query, expected):
+    assert catalogs.build().resolve(query) == expected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("default", id="scope-not-loaded"),
+        pytest.param("ru_cbr_banks", id="outside-loaded-scope"),
+        pytest.param("nope", id="unknown"),
+        pytest.param("eu_fsf", id="added-since-indexing"),
+    ],
+)
+def test_not_queryable(catalogs: Catalogs, name):
+    with pytest.raises(InvalidDatasetQuery, match=name):
+        catalogs.build().resolve(["full", name])
+
+
+def test_index_outside_manifest(catalogs: Catalogs):
+    """An index whose scope the manifest no longer loads is still behind the
+    alias, so its datasets can be queried until it's removed."""
+    old = Catalog(Dataset, {"datasets": [{"name": "old_list"}]})
+    snapshot = ScopeSnapshot.from_dataset("idx-old_list", old.require("old_list"))
+    indexed = catalogs.build(extra=[snapshot])
+    assert indexed.resolve("old_list") == {"idx-old_list": {"old_list"}}
+    assert "idx-old_list" not in indexed.resolve("full")
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        pytest.param("sanctions", {"us_ofac", "gb_hmt"}, id="collection"),
+        pytest.param("#list.sanction", {"us_ofac", "gb_hmt"}, id="tag"),
+    ],
+)
+def test_scope_served_as_indexed(catalogs: Catalogs, query, expected):
+    """A dataset added to an indexed scope since isn't selected: the scope is
+    served as it was indexed."""
+    assert catalogs.build().resolve(query) == {"idx-sanctions": expected}
+
+
+def test_scope_not_indexed(catalogs: Catalogs):
+    indexed = catalogs.build(["blocklist"])
+    with pytest.raises(InvalidDatasetQuery, match="sanctions"):
+        indexed.resolve("sanctions")
+    assert indexed.resolve("#list.sanction") == {}
+    assert indexed.resolve("blocklist") == {"idx-blocklist": {"blocklist"}}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("full", id="collection"),
+        pytest.param({"not": "full"}, id="collection-in-not"),
+        pytest.param({"and": ["full", "#list.sanction"]}, id="collection-in-and"),
+    ],
+)
+def test_manifest_collection_not_indexed_yet(catalogs: Catalogs, query):
+    indexed = catalogs.build(["blocklist"])
+    assert indexed.missing(query) == {"sanctions", "offshoreleaks"}
+    with pytest.raises(DatasetsNotIndexedError) as exc:
+        indexed.resolve(query)
+    assert exc.value.names == {"sanctions", "offshoreleaks"}
+
+
+def test_nested_manifest_collection_not_indexed_yet(catalogs: Catalogs):
+    assert catalogs.available.manifest is not None
+    spec = {"name": "everything", "children": ["full"]}
+    catalogs.available.manifest.datasets.append(spec)
+    catalogs.available.make_dataset(spec)
+    indexed = catalogs.build(["blocklist"])
+    with pytest.raises(DatasetsNotIndexedError) as exc:
+        indexed.resolve("everything")
+    assert exc.value.names == {"sanctions", "offshoreleaks"}
+    assert catalogs.build().resolve("everything") == catalogs.build().resolve("full")
+
+
+def test_no_indexes(catalogs: Catalogs):
+    indexed = catalogs.build([])
+    with pytest.raises(DatasetsNotIndexedError):
+        indexed.resolve("full")
+    with pytest.raises(InvalidDatasetQuery, match="nope"):
+        indexed.resolve("nope")
+
+
+@pytest.mark.parametrize(
+    "query,missing",
+    [
+        pytest.param("eu_fsf", {"eu_fsf"}, id="dataset"),
+        pytest.param({"and": ["full", {"not": "nope"}]}, {"nope"}, id="nested"),
+        pytest.param("sanctions", set(), id="indexed"),
+        pytest.param("full", set(), id="manifest-collection"),
+        pytest.param("#nope", set(), id="tag"),
+    ],
+)
+def test_missing(catalogs: Catalogs, query, missing):
+    assert catalogs.build().missing(query) == missing
+
+
+def test_describes(catalogs: Catalogs):
+    indexed = catalogs.build()
+    assert indexed.describes({"idx-sanctions", "idx-blocklist"})
+    assert not indexed.describes({"idx-sanctions", "idx-sanctions-new"})
+
+
+def snapshot(index: str, scope: str, datasets: list[dict]) -> ScopeSnapshot:
+    return ScopeSnapshot(
+        index=index,
+        scope=scope,
+        created_at=datetime.now(UTC),
+        catalog={"datasets": datasets},
+    )
+
+
+def overlapping(catalogs: Catalogs) -> IndexedCatalog:
+    """The indexes of overlapping scopes, as if both default and sanctions
+    were loaded, with sanctions indexed since gb_hmt was replaced by eu_fsf."""
+    default = snapshot(
+        "idx-default",
+        "default",
+        [
+            {"name": "default", "children": ["sanctions", "interpol"]},
+            {"name": "sanctions", "children": ["us_ofac", "gb_hmt"]},
+            {"name": "us_ofac"},
+            {"name": "gb_hmt"},
+            {"name": "interpol"},
+        ],
+    )
+    sanctions = snapshot(
+        "idx-sanctions",
+        "sanctions",
+        [
+            {"name": "sanctions", "children": ["us_ofac", "eu_fsf"]},
+            {"name": "us_ofac"},
+            {"name": "eu_fsf"},
+        ],
+    )
+    indices = ("idx-default", "idx-sanctions")
+    return IndexedCatalog(indices, catalogs.available, [default, sanctions])
+
+
+def test_datasets_in_more_than_one_index(catalogs: Catalogs):
+    """The first snapshot defines a dataset in more than one."""
+    with capture_logs() as logs:
+        indexed = overlapping(catalogs)
+    [warning] = [log for log in logs if log["log_level"] == "warning"]
+    assert warning["event"] == "Datasets are in more than one index"
+    assert warning["datasets"] == ["sanctions", "us_ofac"]
+    assert indexed.resolve("sanctions") == {
+        "idx-default": {"us_ofac", "gb_hmt"},
+        "idx-sanctions": {"us_ofac"},
+    }
+    assert indexed.resolve("interpol") == {"idx-default": {"interpol"}}
+
+
+def searched(indexed: IndexedCatalog, query) -> list[tuple[str, str | None]]:
+    return indexed.searched(query, indexed.resolve(query))
+
+
+def test_searched(catalogs: Catalogs):
+    assert searched(catalogs.build(), "full") == [
+        ("blocklist", "20261210093000"),
+        ("full", "3"),
+        ("offshoreleaks", "20261201000000"),
+        ("sanctions", "20261216120000"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("us_ofac", id="dataset"),
+        pytest.param(["us_ofac", "gb_hmt"], id="datasets"),
+        pytest.param("#list.sanction", id="tag"),
+    ],
+)
+def test_searched_lists_scope_not_datasets(catalogs: Catalogs, query):
+    assert searched(catalogs.build(), query) == [("sanctions", "20261216120000")]
+
+
+def test_searched_manifest_collection_only_when_named(catalogs: Catalogs):
+    query = {"and": ["full", {"not": "#list.internal"}]}
+    assert searched(catalogs.build(), query) == [
+        ("full", "3"),
+        ("offshoreleaks", "20261201000000"),
+        ("sanctions", "20261216120000"),
+    ]
+    assert searched(catalogs.build(), "offshoreleaks") == [
+        ("offshoreleaks", "20261201000000")
+    ]
+
+
+def test_searched_manifest_collection_without_version(catalogs: Catalogs):
+    assert catalogs.available.manifest is not None
+    for spec in catalogs.available.manifest.datasets:
+        spec.pop("version", None)
+    assert ("full", None) in searched(catalogs.build(), "full")

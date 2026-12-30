@@ -22,8 +22,8 @@ async def update_dataset_version_metric(
     index: str,
     provider: SearchProvider,
 ) -> None:
-    metadata = await provider.get_index_metadata(index)
-    last_export = metadata.get("last_export")
+    metadata = await provider.get_index_metadata(index, "last_export")
+    last_export = metadata.get(index)
     if last_export is None:
         log.warning(
             "No last_export in index metadata", dataset=dataset_name, index=index
