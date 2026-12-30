@@ -34,9 +34,9 @@ Feature: A dataset is only ever indexed in one scope
     Then the manifest is accepted
     And only "offline" is indexed
 
-  Scenario: A manifest `datasets` collection over loaded scopes is accepted
+  Scenario: A manifest `datasets` collection containing loaded scopes is accepted
     Given a manifest that loads "sanctions" and "offshoreleaks"
-    And defines the collection "full" over both, which isn't loaded itself
+    And defines the collection "full" containing both, which isn't loaded itself
     When the available catalog is refreshed
     Then the manifest is accepted
     And "full" has no index of its own

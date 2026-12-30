@@ -7,7 +7,7 @@ Feature: Manifest `datasets` collections
 
   Background:
     Given the manifest loads the scopes "sanctions", "offshoreleaks" and "blocklist"
-    And it defines the collection "full" over all three, which isn't loaded itself
+    And it defines the collection "full" containing all three, which isn't loaded itself
 
   Scenario Outline: A collection naming a dataset no loaded scope indexes is rejected
     Given "full" also names <dataset>, which <reason>
@@ -20,13 +20,13 @@ Feature: Manifest `datasets` collections
       | "nope"         | isn't in any catalog                              |
       | "ru_cbr_banks" | is in the remote catalog, outside the loaded scopes |
 
-  Scenario: A collection over datasets within a loaded scope is accepted
-    Given the manifest also defines the collection "uk_us" over "us_ofac" and "gb_hmt", which "sanctions" contains
+  Scenario: A collection containing datasets within a loaded scope is accepted
+    Given the manifest also defines the collection "uk_us" containing "us_ofac" and "gb_hmt", which "sanctions" contains
     When the available catalog is refreshed
     Then the manifest is accepted
 
-  Scenario: A collection over another manifest `datasets` collection is accepted
-    Given the manifest also defines the collection "everything" over "full"
+  Scenario: A collection containing another manifest `datasets` collection is accepted
+    Given the manifest also defines the collection "everything" containing "full"
     When the available catalog is refreshed
     Then the manifest is accepted
 

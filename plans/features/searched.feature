@@ -11,7 +11,7 @@ Feature: Reporting which data was searched
 
   Background:
     Given the manifest loads the scopes "sanctions", "offshoreleaks" and "blocklist"
-    And it defines the collection "full" over all three at version "3", which isn't loaded itself
+    And it defines the collection "full" containing all three at version "3", which isn't loaded itself
     And "sanctions" is indexed at version "20261216120000"
     And "offshoreleaks" is indexed at version "20261201000000"
     And "blocklist" is indexed at version "20261210093000"

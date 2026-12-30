@@ -7,7 +7,7 @@ Feature: /v2/match dataset queries are resolved against the indexed scopes
     Given a remote catalog with "default" containing "sanctions" and "ru_cbr_banks"
     And the manifest loads the scope "sanctions" from that catalog
     And the manifest's datasets section defines "offshoreleaks" and "blocklist"
-    And it defines the collection "full" over "sanctions", "offshoreleaks" and "blocklist", which isn't loaded itself
+    And it defines the collection "full" containing "sanctions", "offshoreleaks" and "blocklist", which isn't loaded itself
     And the "sanctions" index was built when "sanctions" contained "us_ofac" and "gb_hmt"
     And the available catalog has since been refreshed with "sanctions" containing "us_ofac" and "eu_fsf"
 
