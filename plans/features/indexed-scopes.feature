@@ -52,11 +52,14 @@ Feature: /v2/match dataset queries are resolved against the indexed scopes
     Then the response has no results
     And the response "searched" is empty
 
-  Scenario: An index without a snapshot serves no datasets
+  # Indexes get a snapshot when they're built, so one without is temporary,
+  # e.g. one built by an older yente before the first reindex after an
+  # upgrade.
+  Scenario: An index without a snapshot fails queries until it's rebuilt
     Given the "sanctions" index has no scope snapshot
-    When I match with the dataset query "sanctions"
-    Then the response status is 422
-    And a warning is logged that the index has no scope snapshot
+    When I match with the dataset query "offshoreleaks"
+    Then the response status is 503
+    And an error is logged naming the index without a snapshot
     And there is no fallback to the available catalog
 
   Scenario: An index of a scope no longer loaded is queryable until it's deleted

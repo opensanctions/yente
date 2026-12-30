@@ -6,8 +6,7 @@ Feature: Reporting which data was searched
     names, with its version in the manifest
 
   The report comes from the indexed catalog the search was filtered by. A
-  dataset is only ever in one index, so each selected dataset was searched in
-  exactly one of them.
+  selected dataset indexed in more than one scope was searched in each of them.
 
   Background:
     Given the manifest loads the scopes "sanctions", "offshoreleaks" and "blocklist"
@@ -43,6 +42,14 @@ Feature: Reporting which data was searched
   Scenario: Datasets within a scope aren't listed
     When I match with the dataset query ["us_ofac", "gb_hmt"]
     Then the response "searched" lists only "sanctions"
+
+  Scenario: A dataset indexed in more than one scope is listed under each
+    Given "us_ddtc_debarred" is indexed in both "sanctions" and "blocklist"
+    When I match with the dataset query "us_ddtc_debarred"
+    Then the response "searched" is:
+      | name      | version        |
+      | blocklist | 20261210093000 |
+      | sanctions | 20261216120000 |
 
   Scenario: The default dataset query is reported like any other
     Given YENTE_DEFAULT_DATASET is "full"
