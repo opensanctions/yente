@@ -6,8 +6,7 @@ indexes behind the alias, and the collections that the manifest's `datasets`
 section defines without loading them, like `full`. A dataset that's only in the
 available catalog can't be queried: like a remote catalog's `default` when only
 `sanctions` is loaded, a scope the manifest loads that has no index yet, or a
-dataset added to a scope since its index was built. An index without a
-snapshot serves no datasets.
+dataset added to a scope since its index was built.
 
 The available catalog rejects a manifest `datasets` collection naming a
 dataset no loaded scope indexes, so a dataset it names that the indexed
@@ -135,11 +134,6 @@ class IndexedCatalog:
             )
             for s in snapshots
         }
-        # The scope and index each dataset is indexed in.
-        self.indexed_in: dict[str, tuple[str, str]] = {}
-        for s in snapshots:
-            for ds in s.catalog["datasets"]:
-                self.indexed_in.setdefault(ds["name"], (s.scope, s.index))
         counts = Counter(ds["name"] for s in snapshots for ds in s.catalog["datasets"])
         duplicated = sorted(name for name, count in counts.items() if count > 1)
         if duplicated:

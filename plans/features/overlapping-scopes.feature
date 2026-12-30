@@ -70,16 +70,20 @@ Feature: Datasets indexed in more than one scope
     Then "default" is indexed
     And the "sanctions" index is deleted
 
-  Scenario: Instances with different manifests both index their scopes
-    Given two yente instances share the search backend
-    And one loads "sanctions" and the other loads "default"
-    When both run an index update
-    Then both scopes are indexed
-    And a warning is logged naming the datasets in both
-
   Scenario: A dataset in more than one snapshot is logged as a warning
     Given the snapshots of two indexes behind the alias both contain "us_ofac"
     When the indexed catalog is built
     Then a warning is logged
     And the first index's snapshot defines "us_ofac"
     And a query for "us_ofac" searches both indexes
+
+  # This is more about documenting the consequence than maintaining intended behaviour.
+  Scenario: Two indexes disagree about the children of a collection
+    Given the "default" index is first in index name order
+    And it contains "sanctions" with children "us_ofac" and "gb_hmt"
+    And the "sanctions" index was built after "eu_fsf" replaced "gb_hmt"
+    When I match with the dataset query "sanctions"
+    Then the search is filtered by "us_ofac" and "gb_hmt"
+    And "us_ofac" is searched in both indexes
+    And "eu_fsf" isn't selected
+    And the response "searched" lists both "default" and "sanctions"
