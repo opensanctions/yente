@@ -22,9 +22,14 @@ Feature: A dataset is only ever indexed in one scope
     When the available catalog is refreshed
     Then the manifest is accepted
 
-  Scenario: A loaded dataset with nothing to index doesn't count as a scope
-    Given a manifest that loads every dataset of a catalog without a resource name
-    And loads a collection "offline" over "default", with its own entities URL
+  # The manifest in contrib/dmz/manifest.yml, from the firewall deployment
+  # docs: yente runs without internet access on a copy of the OpenSanctions
+  # catalog and of the default collection's entities, fetched separately. The
+  # catalog only supplies dataset metadata, and "offline" indexes all of
+  # default's entities from the local file in one index.
+  Scenario: Datasets with no entities to load aren't loaded
+    Given a manifest that lists a catalog defining the collection "default" without selecting a resource
+    And defines a collection "offline" containing "default", loaded from a local entities file
     When the available catalog is refreshed
     Then the manifest is accepted
     And only "offline" is indexed

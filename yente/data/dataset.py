@@ -49,8 +49,6 @@ class Dataset(FollowTheMoneyDataset):
         super().__init__(data)
         self.model: YenteDatasetModel = YenteDatasetModel.model_validate(data)
 
-        if self.model.load is None:
-            self.model.load = not self.is_collection
         if self.model.entities_url is None:
             if self.model.path is not None:
                 self.model.entities_url = self.model.path.resolve().as_uri()
@@ -66,6 +64,12 @@ class Dataset(FollowTheMoneyDataset):
                             log.warning(
                                 "Resource %s does not have a checksum.", resource.url
                             )
+
+        # A dataset is loaded by default when it has entities to load.
+        if self.model.load is None:
+            self.model.load = (
+                not self.is_collection and self.model.entities_url is not None
+            )
 
         if self.model.version is None:
             ts: str | None = data.get("last_export", datetime_iso(settings.RUN_DT))

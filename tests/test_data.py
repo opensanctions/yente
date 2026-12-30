@@ -11,7 +11,7 @@ from yente import settings
 from yente.data import get_available_catalog, refresh_catalog
 from yente.data.dataset import Dataset
 from yente.data.loader import load_json_lines
-from yente.data.manifest import Catalog, Manifest
+from yente.data.manifest import Catalog, Manifest, loaded_scopes
 from yente.data.util import expand_dates, get_url_local_path
 from yente.exc import YenteConfigError
 
@@ -323,9 +323,9 @@ async def test_manifest_collection_over_indexed_datasets(datasets):
 
 @pytest.mark.asyncio
 async def test_catalog_loaded_collection_over_leaves_without_entities():
-    """Like the offline example in the firewall docs: the catalog's leaves are
-    loaded by default, but have no entities to index, so only the collection
-    over them is indexed."""
+    """Like the offline example in the firewall docs: the catalog's leaves have
+    no entities to load, so they aren't loaded, and only the collection over
+    them is indexed."""
     catalog = {
         "datasets": [{"name": "default", "children": ["us_ofac"]}, {"name": "us_ofac"}]
     }
@@ -342,7 +342,8 @@ async def test_catalog_loaded_collection_over_leaves_without_entities():
     }
     with patch_catalog_response(catalog):
         loaded = await Catalog.load(Manifest.model_validate(manifest))
-    assert loaded.require("us_ofac").model.load
+    assert not loaded.require("us_ofac").model.load
+    assert [ds.name for ds in loaded_scopes(loaded)] == ["offline"]
 
 
 def test_get_url_local_path():

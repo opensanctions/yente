@@ -108,8 +108,8 @@ class Catalog(DataCatalog[Dataset]):
 
 def loaded_scopes(catalog: Catalog) -> list[Dataset]:
     """The datasets indexed as scopes. A loaded scope has entities to index: a
-    dataset with `load` set but nowhere to load its entities from isn't
-    indexed."""
+    catalog `scope` without a selected resource has nowhere to load its
+    entities from, and isn't indexed."""
     return [
         ds
         for ds in catalog.datasets
