@@ -1,9 +1,9 @@
 from collections.abc import AsyncGenerator
-from typing import Any, TypedDict
+from typing import TypedDict
 
 from yente import settings
 from yente.data.dataset import Dataset
-from yente.data.loader import load_json_lines, load_json_url
+from yente.data.loader import load_json_url, load_lines
 from yente.logs import get_logger
 
 log = get_logger(__name__)
@@ -11,11 +11,6 @@ log = get_logger(__name__)
 
 class DeltaIndex(TypedDict):
     versions: dict[str, str]
-
-
-class EntityOp(TypedDict):
-    op: str
-    entity: dict[str, Any]
 
 
 class DatasetUpdater:
@@ -106,26 +101,27 @@ class DatasetUpdater:
             return True
         return self.target_version > self.base_version
 
-    async def load(self) -> AsyncGenerator[EntityOp, None]:
-        """Generate entity change operations, including payload data."""
+    async def load(self) -> AsyncGenerator[bytes, None]:
+        """Generate the lines to index, unparsed. If is_incremental, each one is an
+        operation, `{"op": ..., "entity": ...}`. Otherwise, it is an entity to add."""
         if self.force_full or self.delta_urls is None:
             if self.dataset.model.entities_url is None:
                 raise RuntimeError(
                     f"No entities source defined for dataset: {self.dataset.name}"
                 )
             base_name = f"{self.dataset.name}-{self.target_version}"
-            async for data in load_json_lines(
+            async for line in load_lines(
                 self.dataset.model.entities_url,
                 base_name,
                 auth_token=self.dataset.model.auth_token,
                 expected_checksum=self.dataset.model.entities_checksum,
             ):
-                yield {"op": "ADD", "entity": data}
+                yield line
             return
 
         for version, url in self.delta_urls:
             base_name = f"{self.dataset.name}-delta-{version}"
-            async for data in load_json_lines(
+            async for line in load_lines(
                 url, base_name, auth_token=self.dataset.model.auth_token
             ):
-                yield data
+                yield line

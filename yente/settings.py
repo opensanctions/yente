@@ -211,6 +211,10 @@ _INDEX_CA_CERT = env_legacy("YENTE_INDEX_CA_PATH", "YENTE_ELASTICSEARCH_CA_PATH"
 INDEX_CA_CERT = None if _INDEX_CA_CERT == "" else _INDEX_CA_CERT
 INDEX_SHARDS = int(env_legacy("YENTE_INDEX_SHARDS", "YENTE_ELASTICSEARCH_SHARDS", "1"))
 INDEX_AUTO_REPLICAS = env_str("YENTE_INDEX_AUTO_REPLICAS", "0-all")
+# How many processes prepare entities for indexing. With 1, this happens in a thread of
+# the yente process itself. A full load has one more bulk request than this in flight at
+# a time, a delta only one.
+INDEX_WORKERS = max(1, env_int("YENTE_INDEX_WORKERS", 1))
 INDEX_NAME = env_legacy("YENTE_INDEX_NAME", "YENTE_ELASTICSEARCH_INDEX", "yente")
 ENTITY_INDEX = f"{INDEX_NAME}-entities"
 # Bump this when the index format changes and a full reindex is required.

@@ -1,27 +1,14 @@
 import asyncio
 import threading
-from collections.abc import AsyncGenerator, AsyncIterable
+from collections.abc import Awaitable, Callable
 from typing import Any
-
-from followthemoney import registry
-from followthemoney.exc import FollowTheMoneyException
-from followthemoney.names import entity_names
 
 from yente import settings
 from yente.data import get_catalog
 from yente.data.dataset import Dataset
-from yente.data.entity import Entity
 from yente.data.manifest import Catalog
 from yente.data.metrics import update_dataset_version_metric
 from yente.data.updater import DatasetUpdater
-from yente.data.util import (
-    address_token_variants,
-    address_tokens,
-    deletion_variants,
-    entity_weak_names,
-    expand_dates,
-    index_symbols,
-)
 from yente.logs import get_logger
 from yente.provider import SearchProvider, with_provider
 from yente.search import audit_log
@@ -30,19 +17,13 @@ from yente.search.lock import (
     LockSession,
     acquire_lock,
     get_lock_index_name,
-    refresh_lock,
     release_lock,
 )
 from yente.search.mapping import (
-    ADDRESS_TOKENS_FIELD,
-    ADDRESS_VARIANTS_FIELD,
     INDEX_SETTINGS,
-    NAME_JOINED_FIELD,
-    NAME_PART_FIELD,
-    NAME_SYMBOLS_FIELD,
-    NAME_VARIANTS_FIELD,
     make_entity_mapping,
 )
+from yente.search.pipeline import write_entities
 from yente.search.versions import (
     IndexInfo,
     build_index_name,
@@ -55,101 +36,19 @@ log = get_logger(__name__)
 lock = threading.Lock()
 
 
-def build_entity_action(
-    index: str,
-    op_code: str,
-    entity_data: dict[str, Any],
-    datasets: set[str],
-    dataset: Dataset,
-) -> dict[str, Any] | None:
-    """Build a single bulk action dict from a raw entity op, or None on error."""
-    if op_code == "DEL":
-        return {
-            "_op_type": "delete",
-            "_index": index,
-            "_id": entity_data["id"],
-        }
-    try:
-        entity = Entity.from_dict(entity_data)
-        entity.datasets = entity.datasets.intersection(datasets)
-        if not len(entity.datasets):
-            entity.datasets.add(dataset.name)
-        if dataset.ns is not None:
-            entity = dataset.ns.apply(entity)
-        return {
-            "_index": index,
-            "_id": entity.id,
-            "_source": build_indexable_entity_doc(entity),
-        }
-    except FollowTheMoneyException as exc:
-        log.error(f"Invalid entity: {exc}", data=entity_data)
-        return None
-
-
-async def iter_entity_docs(
-    updater: DatasetUpdater, index: str
-) -> AsyncGenerator[dict[str, Any], None]:
-    dataset = updater.dataset
-    datasets = set(dataset.dataset_names)
-    idx = 0
-    ops: dict[str, int] = {"ADD": 0, "DEL": 0, "MOD": 0}
-    async for data in updater.load():
-        if idx % 1000 == 0 and idx > 0:
-            log.info(f"Index: {idx} entities...", index=index)
-        op_code = data["op"]
-        idx += 1
-        ops[op_code] += 1
-        action = build_entity_action(index, op_code, data["entity"], datasets, dataset)
-        if action is not None:
-            yield action
-    log.info(
-        f"Indexed {idx} entities",
-        added=ops["ADD"],
-        modified=ops["MOD"],
-        deleted=ops["DEL"],
-    )
-
-
-def build_indexable_entity_doc(entity: Entity) -> dict[str, Any]:
-    doc = entity.to_dict(matchable=True)
-    entity_id = doc.pop("id")
-    doc["entity_id"] = entity_id
-
-    # Total number of values in the entity, used to up-score on
-    # large (i.e. important) entities.
-    doc["entity_values_count"] = sum([len(v) for v in doc["properties"].values()])
-
-    name_parts: set[str] = set()
-    name_symbols: set[str] = set()
-    name_joined: set[str] = set()
-    name_variants: set[str] = set()
-    names = entity_names(
-        entity, infer_initials=False, phonetics=False, consolidate=False
-    )
-    for name in names:
-        name_symbols.update(index_symbols(name.symbols))
-        comparables = [part.comparable for part in name.parts]
-        for comparable in comparables:
-            if comparable not in name_parts:
-                name_parts.add(comparable)
-                name_variants.update(deletion_variants(comparable))
-        if len(comparables) > 0:
-            name_joined.add("".join(comparables))
-
-    for weak in entity_weak_names(entity):
-        name_parts.add(weak)
-
-    doc[NAME_PART_FIELD] = list(name_parts)
-    doc[NAME_SYMBOLS_FIELD] = list(name_symbols)
-    doc[NAME_JOINED_FIELD] = list(name_joined)
-    doc[NAME_VARIANTS_FIELD] = list(name_variants)
-    tokens = address_tokens(entity)
-    doc[ADDRESS_TOKENS_FIELD] = list(tokens)
-    doc[ADDRESS_VARIANTS_FIELD] = list(address_token_variants(tokens))
-    if registry.date.group is not None:
-        doc[registry.date.group] = expand_dates(doc.pop(registry.date.group, []))
-    doc["text"] = entity.pop("indexText")
-    return doc
+async def retry_step(step: Callable[[], Awaitable[object]]) -> None:
+    """Run one of the steps that put a finished index into service, and repeat it on
+    errors for about a minute. At worst, that logs an audit message twice."""
+    for delay in (2, 4, 8, 16, 32):
+        try:
+            await step()
+            return
+        # The providers don't wrap all client errors, and a needless retry is cheap
+        # compared to indexing everything again.
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"Could not finish index, retrying in {delay}s: {exc}")
+            await asyncio.sleep(delay)
+    await step()
 
 
 async def get_index_version(provider: SearchProvider, dataset: Dataset) -> str | None:
@@ -224,35 +123,7 @@ async def index_entities(
         )
 
     try:
-        docs = iter_entity_docs(updater, next_index)
-
-        # Little wrapper to refresh the lock every now and then
-        async def refresh_lock_iterator(
-            it: AsyncIterable[dict[str, Any]],
-        ) -> AsyncIterable[dict[str, Any]]:
-            idx = 0
-            async for item in it:
-                idx += 1
-                # Refresh the lock every 50,000 documents. Should be enough not to
-                # lose the lock, expiration time is lock.LOCK_EXPIRATION_TIME (currently 10 minutes)
-                if idx % 50000 == 0:
-                    lock_refreshed = await refresh_lock(provider, lock_session)
-                    if not lock_refreshed:
-                        raise RuntimeError(
-                            "Failed to refresh re-index lock, aborting re-index"
-                        )
-                yield item
-
-        await provider.bulk_index(refresh_lock_iterator(docs))
-        await audit_log.log_audit_message(
-            provider,
-            AuditLogEventType.REINDEX_COMPLETED,
-            index=next_index,
-            dataset=dataset.name,
-            dataset_version=updater.target_version,
-            message=f"{'Incremental' if is_partial_reindex else 'Full'} reindex of {dataset.name} to {next_index} completed",
-        )
-
+        await write_entities(provider, updater, next_index, lock_session)
     except Exception as exc:
         detail = getattr(exc, "detail", str(exc))
         log.exception(
@@ -282,6 +153,18 @@ async def index_entities(
             )
         raise
 
+    # From here on the index is complete, so a brief outage must not discard it.
+    await retry_step(
+        lambda: audit_log.log_audit_message(
+            provider,
+            AuditLogEventType.REINDEX_COMPLETED,
+            index=next_index,
+            dataset=dataset.name,
+            dataset_version=updater.target_version,
+            message=f"{'Incremental' if is_partial_reindex else 'Full'} reindex of {dataset.name} to {next_index} completed",
+        )
+    )
+
     # Always overwrite metadata: a fresh index has none, and a cloned index
     # inherits the source's _meta (mappings can't be overridden in a clone request).
     #
@@ -291,15 +174,12 @@ async def index_entities(
     index_metadata: dict[str, Any] = {}
     if dataset.model.last_export is not None:
         index_metadata["last_export"] = dataset.model.last_export.isoformat()
-    await provider.set_index_metadata(next_index, index_metadata)
-
-    await provider.refresh(index=next_index)
+    await retry_step(lambda: provider.set_index_metadata(next_index, index_metadata))
+    await retry_step(lambda: provider.refresh(index=next_index))
     dataset_prefix = build_index_name_prefix(dataset.name)
     # FIXME: we're not actually deleting old indexes here any more!
-    await provider.rollover_index(
-        alias,
-        next_index,
-        prefix=dataset_prefix,
+    await retry_step(
+        lambda: provider.rollover_index(alias, next_index, prefix=dataset_prefix)
     )
     await audit_log.log_audit_message(
         provider,

@@ -16,7 +16,7 @@ from opentelemetry import trace
 
 from yente import settings
 from yente.logs import get_logger
-from yente.provider.base import SearchProvider
+from yente.provider.base import BULK_TIMEOUT, RETRY_STATUS, SearchProvider
 from yente.provider.exc import (
     SearchProviderError,
     SearchProviderInvalidQueryError,
@@ -47,6 +47,13 @@ def traced(method: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+def is_unavailable(exc: Exception | None) -> bool:
+    """Whether a request failed for a reason that is likely to pass."""
+    if isinstance(exc, ConnectionError):
+        return True
+    return isinstance(exc, TransportError) and exc.status_code in RETRY_STATUS
+
+
 class OpenSearchServiceType(StrEnum):
     ES = "es"
     AOSS = "aoss"  # Amazon OpenSearch Serverless
@@ -55,6 +62,7 @@ class OpenSearchServiceType(StrEnum):
 class OpenSearchProvider(SearchProvider):
     service_type: OpenSearchServiceType
     client: AsyncOpenSearch
+    bulk_client: AsyncOpenSearch
 
     @classmethod
     async def create(cls) -> "OpenSearchProvider":
@@ -94,7 +102,12 @@ class OpenSearchProvider(SearchProvider):
                 # Cluster health is not supported for Serverless
                 if service_type != OpenSearchServiceType.AOSS:
                     await es.cluster.health(wait_for_status="yellow", timeout=5)
-                return OpenSearchProvider(es, service_type)
+
+                # bulk_write must see each failure: the transport would repeat a
+                # delete whose response got lost, and return its 404 as a first result.
+                bulk_client = AsyncOpenSearch(**{**kwargs, "max_retries": 0})
+
+                return OpenSearchProvider(es, bulk_client, service_type)
             except (TransportError, ConnectionError) as exc:
                 log.error(f"Cannot connect to OpenSearch: {exc!r}")
                 if es is not None:
@@ -104,14 +117,19 @@ class OpenSearchProvider(SearchProvider):
         raise RuntimeError("Could not connect to OpenSearch.")
 
     def __init__(
-        self, client: AsyncOpenSearch, service_type: OpenSearchServiceType
+        self,
+        client: AsyncOpenSearch,
+        bulk_client: AsyncOpenSearch,
+        service_type: OpenSearchServiceType,
     ) -> None:
         super().__init__()
         self.client = client
+        self.bulk_client = bulk_client
         self.service_type = service_type
 
     async def close(self) -> None:
         await self.client.close()
+        await self.bulk_client.close()
 
     @traced
     async def refresh(self, index: str) -> None:
@@ -383,6 +401,14 @@ class OpenSearchProvider(SearchProvider):
         # The lock document is missing when no yente instance holds the lock.
         except NotFoundError:
             return None
+        # The indexer keeps its lock while the index is briefly unreachable, but gives
+        # it up on any other error.
+        except TransportError as exc:
+            if is_unavailable(exc):
+                raise SearchProviderUnavailableError(
+                    f"Error getting document: {exc}"
+                ) from exc
+            raise SearchProviderError(f"Error getting document: {exc}") from exc
         except Exception as exc:
             raise SearchProviderError(f"Error getting document: {exc}") from exc
 
@@ -435,4 +461,26 @@ class OpenSearchProvider(SearchProvider):
             # the index rejects a create for a lock document that exists, so
             # acquire_lock sees that another instance holds the lock.
             if not ok:
-                raise SearchProviderError(f"Could not index entity: {item!r}")
+                ((_, result),) = item.items()
+                msg = f"Could not index entity: {item!r}"
+                if is_unavailable(result.get("exception")):
+                    raise SearchProviderUnavailableError(msg)
+                raise SearchProviderError(msg)
+
+    @traced
+    async def _bulk_request(self, operations: list[bytes]) -> list[dict[str, Any]]:
+        try:
+            response = await self.bulk_client.bulk(
+                body=b"".join(operations),
+                params={
+                    "filter_path": "items.*.status,items.*.error",
+                    "request_timeout": BULK_TIMEOUT,
+                },
+            )
+        except TransportError as exc:
+            if is_unavailable(exc):
+                raise SearchProviderUnavailableError(
+                    f"Could not reach index: {exc}"
+                ) from exc
+            raise SearchProviderError(f"Could not index entities: {exc}") from exc
+        return cast(list[dict[str, Any]], response.get("items", []))

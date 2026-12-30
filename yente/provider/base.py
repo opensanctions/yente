@@ -1,5 +1,21 @@
+import asyncio
+import time
 from collections.abc import AsyncIterable, Iterable
 from typing import Any
+
+from yente.logs import get_logger
+from yente.provider.exc import SearchProviderError, SearchProviderUnavailableError
+
+log = get_logger(__name__)
+
+# The statuses of a request or a document that was rejected for a passing reason.
+RETRY_STATUS = (429, 502, 503, 504)
+# How long to keep retrying a bulk write. This must stay well below
+# lock.LOCK_EXPIRATION_TIME: the lock can't be refreshed while the index is down.
+BULK_RETRY_WINDOW = 5 * 60.0
+BULK_MAX_BACKOFF = 30.0
+# Timeout of a single bulk request, in seconds.
+BULK_TIMEOUT = 60.0
 
 
 class SearchProvider:
@@ -88,3 +104,72 @@ class SearchProvider:
     ) -> None:
         """Perform an iterable of bulk actions to the search index."""
         raise NotImplementedError
+
+    async def _bulk_request(self, operations: list[bytes]) -> list[dict[str, Any]]:
+        """Send one bulk request, without retries, and return the result of each
+        operation, in order.
+
+        Raises SearchProviderUnavailableError if the same request can succeed later.
+        """
+        raise NotImplementedError
+
+    async def bulk_write(self, operations: list[bytes], ordered: bool = False) -> None:
+        """Write serialized bulk operations, waiting out outages of the index.
+
+        Each operation is the action line and, if it has one, the source line. An
+        operation may be sent more than once, so they must all be idempotent: `index`
+        and `delete`, but not `create`.
+
+        Set `ordered` if several operations can affect the same document. Everything
+        from the first rejected operation on is then sent again, so that a retry can't
+        overwrite the result of a later operation.
+        """
+        deadline = time.monotonic() + BULK_RETRY_WINDOW
+        attempt = 0
+        while True:
+            error: SearchProviderUnavailableError
+            try:
+                items = await self._bulk_request(operations)
+            except SearchProviderUnavailableError as exc:
+                error = exc
+            else:
+                if len(items) != len(operations):
+                    raise SearchProviderError(
+                        f"Sent {len(operations)} bulk operations, got {len(items)} results"
+                    )
+                rejected: list[tuple[int, dict[str, Any]]] = []
+                for idx, item in enumerate(items):
+                    ((op_type, result),) = item.items()
+                    status = result["status"]
+                    if 200 <= status < 300:
+                        continue
+                    if status in RETRY_STATUS:
+                        rejected.append((idx, result))
+                        continue
+                    # An earlier attempt may have deleted the document, or the operation
+                    # that adds it was just rejected.
+                    may_be_missing = attempt > 0 or (ordered and len(rejected) > 0)
+                    if op_type == "delete" and status == 404 and may_be_missing:
+                        continue
+                    raise SearchProviderError(f"Could not index entity: {item!r}")
+
+                if not rejected:
+                    return
+
+                if ordered:
+                    first_rejected, _ = rejected[0]
+                    operations = operations[first_rejected:]
+                else:
+                    operations = [operations[idx] for idx, _ in rejected]
+
+                _, sample = rejected[-1]
+                error = SearchProviderUnavailableError(
+                    f"{len(rejected)} document(s) rejected: {sample!r}"
+                )
+
+            delay = min(2.0**attempt, BULK_MAX_BACKOFF)
+            if time.monotonic() + delay > deadline:
+                raise error
+            attempt += 1
+            log.warning(f"Bulk write failed, retrying in {delay:.0f}s: {error}")
+            await asyncio.sleep(delay)
