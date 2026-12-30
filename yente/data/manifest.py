@@ -102,6 +102,7 @@ class Catalog(DataCatalog[Dataset]):
             catalog.make_dataset(dataset_spec)
 
         check_scopes_disjoint(catalog)
+        check_manifest_collections(catalog)
         return catalog
 
 
@@ -128,4 +129,34 @@ def check_scopes_disjoint(catalog: Catalog) -> None:
                 raise YenteConfigError(
                     f"Dataset {dataset.name!r} would be indexed in more than "
                     f"one scope: {other!r} and {scope.name!r}"
+                )
+
+
+def manifest_collections(catalog: Catalog) -> list[Dataset]:
+    """The collections defined in the manifest's `datasets` section that aren't
+    loaded themselves, like `full`."""
+    if catalog.manifest is None:
+        return []
+    collections: list[Dataset] = []
+    for spec in catalog.manifest.datasets:
+        dataset = catalog.get(spec["name"])
+        if dataset is not None and dataset.is_collection and not dataset.model.load:
+            collections.append(dataset)
+    return collections
+
+
+def check_manifest_collections(catalog: Catalog) -> None:
+    """Reject a manifest `datasets` collection that names a dataset no loaded
+    scope indexes, so that once the loaded scopes are indexed, the collection
+    selects every dataset it names."""
+    collections = manifest_collections(catalog)
+    queryable = {c.name for c in collections}
+    for scope in loaded_scopes(catalog):
+        queryable.update(dataset.name for dataset in scope.datasets)
+    for collection in collections:
+        for name in sorted(collection.model.children):
+            if name not in queryable:
+                raise YenteConfigError(
+                    f"Collection {collection.name!r} includes {name!r}, "
+                    f"which no loaded scope indexes"
                 )

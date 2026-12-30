@@ -11,7 +11,11 @@ from structlog.testing import capture_logs
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
 from yente.exc import YenteConfigError
-from yente.search.indexed_catalog import IndexedCatalog, check_scopes_unchanged
+from yente.search.indexed_catalog import (
+    DatasetsNotIndexedError,
+    IndexedCatalog,
+    check_scopes_unchanged,
+)
 from yente.search.scope_snapshot import ScopeSnapshot
 
 
@@ -177,12 +181,41 @@ def test_scope_not_indexed(catalogs: Catalogs):
     with pytest.raises(InvalidDatasetQuery, match="sanctions"):
         indexed.resolve("sanctions")
     assert indexed.resolve("#list.sanction") == {}
-    assert indexed.resolve("full") == {"idx-blocklist": {"blocklist"}}
+    assert indexed.resolve("blocklist") == {"idx-blocklist": {"blocklist"}}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("full", id="collection"),
+        pytest.param({"not": "full"}, id="collection-in-not"),
+        pytest.param({"and": ["full", "#list.sanction"]}, id="collection-in-and"),
+    ],
+)
+def test_manifest_collection_not_indexed_yet(catalogs: Catalogs, query):
+    indexed = catalogs.build(["blocklist"])
+    assert indexed.missing(query) == {"sanctions", "offshoreleaks"}
+    with pytest.raises(DatasetsNotIndexedError) as exc:
+        indexed.resolve(query)
+    assert exc.value.names == {"sanctions", "offshoreleaks"}
+
+
+def test_nested_manifest_collection_not_indexed_yet(catalogs: Catalogs):
+    assert catalogs.available.manifest is not None
+    spec = {"name": "everything", "children": ["full"]}
+    catalogs.available.manifest.datasets.append(spec)
+    catalogs.available.make_dataset(spec)
+    indexed = catalogs.build(["blocklist"])
+    with pytest.raises(DatasetsNotIndexedError) as exc:
+        indexed.resolve("everything")
+    assert exc.value.names == {"sanctions", "offshoreleaks"}
+    assert catalogs.build().resolve("everything") == catalogs.build().resolve("full")
 
 
 def test_no_indexes(catalogs: Catalogs):
     indexed = catalogs.build([])
-    assert indexed.resolve("full") == {}
+    with pytest.raises(DatasetsNotIndexedError):
+        indexed.resolve("full")
     with pytest.raises(InvalidDatasetQuery, match="nope"):
         indexed.resolve("nope")
 

@@ -276,6 +276,52 @@ async def test_catalog_with_disjoint_scopes(manifest):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "child",
+    [
+        pytest.param("nope", id="not-in-any-catalog"),
+        pytest.param("interpol", id="outside-loaded-scopes"),
+    ],
+)
+async def test_manifest_collection_naming_dataset_not_indexed(child):
+    manifest = {
+        "catalogs": [{"url": CATALOG_URL, "scope": "sanctions"}],
+        "datasets": [{"name": "full", "children": ["sanctions", child]}],
+    }
+    with (
+        patch_catalog_response(OVERLAPPING_CATALOG),
+        pytest.raises(YenteConfigError, match=f"'full' includes '{child}'"),
+    ):
+        await Catalog.load(Manifest.model_validate(manifest))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "datasets",
+    [
+        pytest.param(
+            [{"name": "uk_us", "children": ["us_ofac", "gb_hmt"]}],
+            id="within-loaded-scope",
+        ),
+        pytest.param(
+            [
+                {"name": "full", "children": ["sanctions"]},
+                {"name": "everything", "children": ["full"]},
+            ],
+            id="over-manifest-collection",
+        ),
+    ],
+)
+async def test_manifest_collection_over_indexed_datasets(datasets):
+    manifest = {
+        "catalogs": [{"url": CATALOG_URL, "scope": "sanctions"}],
+        "datasets": datasets,
+    }
+    with patch_catalog_response(OVERLAPPING_CATALOG):
+        await Catalog.load(Manifest.model_validate(manifest))
+
+
+@pytest.mark.asyncio
 async def test_catalog_loaded_collection_over_leaves_without_entities():
     """Like the offline example in the firewall docs: the catalog's leaves are
     loaded by default, but have no entities to index, so only the collection

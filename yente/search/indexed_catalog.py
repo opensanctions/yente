@@ -9,11 +9,17 @@ available catalog can't be queried: like a remote catalog's `default` when only
 dataset added to a scope since its index was built. An index without a
 snapshot serves no datasets.
 
+The available catalog rejects a manifest `datasets` collection naming a
+dataset no loaded scope indexes, so a dataset it names that the indexed
+catalog doesn't have will be indexed. A query naming the collection until
+then fails as not indexed yet, rather than search fewer datasets than the
+collection names.
+
 A dataset query is evaluated against one catalog of the queryable datasets, in
 which a dataset's definition comes from the snapshot of the index containing
 it. A manifest collection's children resolve to the datasets of the same
-names, so it selects only those indexed. The leaf datasets the query selects
-are then attributed to the indexes that contain them.
+names. The leaf datasets the query selects are then attributed to the indexes
+that contain them.
 
 The available catalog rejects manifests that would index a dataset in more
 than one scope, so a dataset name is in at most one snapshot. A name in more
@@ -35,26 +41,13 @@ from followthemoney.dataset import Dataset as FTMDataset
 
 from yente import settings
 from yente.data import get_available_catalog
-from yente.data.manifest import Catalog, loaded_scopes
+from yente.data.manifest import Catalog, loaded_scopes, manifest_collections
 from yente.exc import YenteConfigError
 from yente.logs import get_logger
 from yente.provider import SearchProvider
 from yente.search.scope_snapshot import ScopeSnapshot, get_snapshots, snapshot_dataset
 
 log = get_logger(__name__)
-
-
-def manifest_collections(available: Catalog) -> list[dict[str, Any]]:
-    """The collections defined in the manifest's datasets section that aren't
-    loaded themselves, like `full`."""
-    if available.manifest is None:
-        return []
-    collections: list[dict[str, Any]] = []
-    for spec in available.manifest.datasets:
-        dataset = available.get(spec["name"])
-        if dataset is not None and dataset.is_collection and not dataset.model.load:
-            collections.append(snapshot_dataset(dataset))
-    return collections
 
 
 def named_datasets(query: DatasetQuery) -> set[str]:
@@ -64,6 +57,15 @@ def named_datasets(query: DatasetQuery) -> set[str]:
     if isinstance(query, Mapping):
         return named_datasets(next(iter(query.values())))
     return set().union(*(named_datasets(item) for item in query))
+
+
+class DatasetsNotIndexedError(Exception):
+    """A query names manifest `datasets` collections whose datasets aren't all
+    indexed yet."""
+
+    def __init__(self, names: set[str]) -> None:
+        self.names = names
+        super().__init__("Datasets are not indexed yet: " + ", ".join(sorted(names)))
 
 
 class IndexedCatalog:
@@ -82,7 +84,7 @@ class IndexedCatalog:
         datasets: dict[str, dict[str, Any]] = {}
         for ds in (ds for s in snapshots for ds in s.catalog["datasets"]):
             datasets.setdefault(ds["name"], ds)
-        collections = manifest_collections(available)
+        collections = [snapshot_dataset(ds) for ds in manifest_collections(available)]
         for ds in collections:
             datasets.setdefault(ds["name"], ds)
         # The version the manifest gives each of its collections, if any. A
@@ -96,6 +98,21 @@ class IndexedCatalog:
         # The scope of each index, and the version it was indexed at.
         self.scopes = {s.index: (s.scope, scope_version(s)) for s in snapshots}
         self.catalog = DataCatalog(FTMDataset, {"datasets": list(datasets.values())})
+        # The datasets each manifest `datasets` collection names, directly or
+        # through another such collection, that aren't indexed yet.
+        self.not_indexed: dict[str, set[str]] = {
+            ds["name"]: set(ds.get("children", [])) - set(datasets)
+            for ds in collections
+        }
+        changed = True
+        while changed:
+            changed = False
+            for name, pending in self.not_indexed.items():
+                for child in self.catalog.require(name).model.children:
+                    nested = self.not_indexed.get(child, set())
+                    if not nested <= pending:
+                        pending.update(nested)
+                        changed = True
         # The leaf datasets of each index.
         self.leaves = {
             s.index: frozenset(
@@ -125,18 +142,31 @@ class IndexedCatalog:
         one since removed from the alias, doesn't change the results."""
         return searched <= set(self.indices)
 
+    def not_indexed_for(self, query: DatasetQuery) -> set[str]:
+        """The datasets the manifest `datasets` collections a valid query names
+        need, but that aren't indexed yet."""
+        names = named_datasets(query)
+        return set().union(*(self.not_indexed.get(name, set()) for name in names))
+
     def missing(self, query: DatasetQuery) -> set[str]:
-        """The datasets a valid query names that the catalog doesn't have."""
-        return {
-            name for name in named_datasets(query) if self.catalog.get(name) is None
-        }
+        """The datasets a valid query needs that the catalog doesn't have: the
+        datasets it names, and those of the manifest `datasets` collections it
+        names."""
+        names = named_datasets(query)
+        unknown = {name for name in names if self.catalog.get(name) is None}
+        return unknown | self.not_indexed_for(query)
 
     def resolve(self, query: DatasetQuery) -> dict[str, set[str]]:
         """The names of the leaf datasets a query selects, by index. Indexes in
         which it selects none are left out.
 
-        Raises InvalidDatasetQuery for a dataset that can't be queried."""
+        Raises InvalidDatasetQuery for a dataset that can't be queried, and
+        DatasetsNotIndexedError for a manifest `datasets` collection whose
+        datasets aren't all indexed yet."""
         validate_query(query)
+        not_indexed = self.not_indexed_for(query)
+        if not_indexed:
+            raise DatasetsNotIndexedError(not_indexed)
         selected = {ds.name for ds in evaluate_query(self.catalog, query)}
         by_index: dict[str, set[str]] = {}
         for index, leaves in self.leaves.items():

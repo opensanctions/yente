@@ -554,8 +554,6 @@ def refreshed_catalog() -> Catalog:
     [
         pytest.param({"datasets": ["alpha"]}, ["alpha-person"], id="removed"),
         pytest.param({"datasets": ["#list.sanction"]}, ["alpha-person"], id="tag"),
-        # default resolves to the indexed beta. gamma isn't indexed.
-        pytest.param({"datasets": ["default"]}, ["beta-person"], id="collection"),
     ],
 )
 @pytest.mark.usefixtures("match_v2_dataset")
@@ -563,6 +561,31 @@ def test_dataset_query_uses_indexed_catalog(monkeypatch, filters, expected):
     monkeypatch.setattr(yente.data, "_available_catalog", refreshed_catalog())
     body = {"query": QUERY_PERSON, "filters": filters}
     assert sorted(result_ids(body)) == expected
+
+
+@pytest.mark.parametrize(
+    "datasets",
+    [
+        pytest.param("default", id="collection"),
+        pytest.param({"not": "default"}, id="collection-in-not"),
+    ],
+)
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_collection_with_dataset_not_indexed_yet(monkeypatch, datasets):
+    """default contains gamma, which isn't indexed."""
+    monkeypatch.setattr(yente.data, "_available_catalog", refreshed_catalog())
+    resp = post({"query": QUERY_PERSON, "filters": {"datasets": datasets}})
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Datasets are not indexed yet: gamma"
+    assert "searched" not in resp.json()
+
+
+@pytest.mark.usefixtures("match_v2_dataset")
+def test_default_collection_with_dataset_not_indexed_yet(monkeypatch):
+    monkeypatch.setattr(yente.data, "_available_catalog", refreshed_catalog())
+    monkeypatch.setattr(settings, "DEFAULT_DATASET", "default")
+    resp = post({"query": QUERY_PERSON})
+    assert resp.status_code == 503
 
 
 @pytest.mark.usefixtures("match_v2_dataset")
@@ -619,6 +642,15 @@ def test_missing_dataset_rebuilds_catalog_when_alias_changed():
     with capture_logs() as logs:
         ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "beta"}})
     assert ids == ["beta-person"]
+    events = [log["event"] for log in logs]
+    assert "Search ran against indexes not in the indexed catalog" not in events
+
+
+@pytest.mark.usefixtures("outdated_indexed_catalog")
+def test_collection_not_indexed_yet_rebuilds_catalog_when_alias_changed():
+    with capture_logs() as logs:
+        ids = result_ids({"query": QUERY_PERSON, "filters": {"datasets": "default"}})
+    assert sorted(ids) == ["alpha-person", "beta-person"]
     events = [log["event"] for log in logs]
     assert "Search ran against indexes not in the indexed catalog" not in events
 

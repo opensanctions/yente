@@ -91,7 +91,9 @@ datasets:
 
 Other datasets in a catalog the manifest lists can't be queried, and a query for them gets a 422 response. In the example above, that includes the OpenSanctions `default` collection, since only its `sanctions` scope is loaded.
 
-A dataset can only be queried once it's indexed. Until then, a query naming it gets a 422 response, for example right after yente is first started, a scope was added to the manifest, or a dataset was added to a loaded scope since the scope's index was built. Collections and tags select only the datasets that are indexed, as they were indexed.
+A dataset can only be queried once it's indexed. Until then, a query naming it gets a 422 response, for example right after yente is first started, a scope was added to the manifest, or a dataset was added to a loaded scope since the scope's index was built. Tags and the collections of a catalog, like `sanctions`, select the datasets that are indexed, as they were indexed.
+
+A collection defined in the manifest's `datasets` section without being loaded itself, like `full` above, may only include datasets that the loaded scopes index, or other such collections. Otherwise, yente rejects the manifest. A query that names such a collection before every dataset it includes is indexed gets a 503 response, and can be retried.
 
 A `/v2/match` response lists the data its results come from in `searched`: each loaded scope in whose index the query selected datasets, with the version it was indexed at, and each collection from the manifest's `datasets` section that the query names, with the version the manifest gives it, if any.
 

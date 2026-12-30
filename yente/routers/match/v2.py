@@ -1,6 +1,6 @@
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.models import Example
 from followthemoney import model
@@ -39,6 +39,7 @@ from yente.routers.util import ProviderDep, find_algorithm
 from yente.scoring import score_results
 from yente.search.indexed_catalog import (
     SEARCHED_INDICES_AGGREGATION,
+    DatasetsNotIndexedError,
     IndexedCatalog,
     check_alias_unchanged,
     get_indexed_catalog,
@@ -216,6 +217,8 @@ def resolve_datasets(
             input=query,
         )
         raise RequestValidationError([error])
+    except DatasetsNotIndexedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 async def resolve_indexed_datasets(
@@ -226,7 +229,7 @@ async def resolve_indexed_datasets(
     """The indexed catalog and the names of the leaf datasets a query selects
     in it, by index."""
     indexed = await get_indexed_catalog(provider, outdated)
-    # A query naming a dataset the catalog doesn't have fails before it
+    # A query needing a dataset the catalog doesn't have fails before it
     # searches, so it can't find that an index containing the dataset has
     # since joined the alias. The alias is checked instead.
     if indexed.missing(query):
@@ -290,7 +293,8 @@ def check_matcher_options(
         503: {
             "model": ErrorResponse,
             "description": "Temporarily unavailable, e.g. while the indexes "
-            "change. The request can be retried.",
+            "change, or before every dataset of a collection the query names is "
+            "indexed. The request can be retried.",
         },
     },
 )
