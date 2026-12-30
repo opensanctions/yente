@@ -10,11 +10,9 @@ from structlog.testing import capture_logs
 
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
-from yente.exc import YenteConfigError
 from yente.search.indexed_catalog import (
     DatasetsNotIndexedError,
     IndexedCatalog,
-    check_scopes_unchanged,
 )
 from yente.search.scope_snapshot import ScopeSnapshot
 
@@ -280,56 +278,14 @@ def test_datasets_in_more_than_one_index(catalogs: Catalogs):
     """The first snapshot defines a dataset in more than one."""
     with capture_logs() as logs:
         indexed = overlapping(catalogs)
-    [error] = [log for log in logs if log["log_level"] == "error"]
-    assert error["event"] == "Datasets are in more than one index"
-    assert error["datasets"] == ["sanctions", "us_ofac"]
+    [warning] = [log for log in logs if log["log_level"] == "warning"]
+    assert warning["event"] == "Datasets are in more than one index"
+    assert warning["datasets"] == ["sanctions", "us_ofac"]
     assert indexed.resolve("sanctions") == {
         "idx-default": {"us_ofac", "gb_hmt"},
         "idx-sanctions": {"us_ofac"},
     }
     assert indexed.resolve("interpol") == {"idx-default": {"interpol"}}
-
-
-def catalog_loading(*scopes: dict) -> Catalog:
-    """A catalog loading each of the given datasets as a scope."""
-    datasets = [
-        {**ds, "entities_url": f"https://data.example.com/{ds['name']}.json"}
-        for ds in scopes
-    ]
-    return Catalog(Dataset, {"datasets": [*datasets, {"name": "us_ofac"}]})
-
-
-SANCTIONS = {"name": "sanctions", "children": ["us_ofac"], "load": True}
-DEFAULT = {"name": "default", "children": ["sanctions"], "load": True}
-
-
-def indexed_sanctions(catalog: Catalog) -> IndexedCatalog:
-    sanctions = snapshot(
-        "idx-sanctions",
-        "sanctions",
-        [{"name": "sanctions", "children": ["us_ofac"]}, {"name": "us_ofac"}],
-    )
-    return IndexedCatalog(("idx-sanctions",), catalog, [sanctions])
-
-
-@pytest.mark.parametrize(
-    "catalog",
-    [
-        pytest.param(catalog_loading(SANCTIONS), id="same-scope"),
-        pytest.param(catalog_loading(), id="scope-dropped"),
-        pytest.param(
-            catalog_loading({"name": "other", "load": True}), id="other-scope"
-        ),
-    ],
-)
-def test_scopes_unchanged(catalog: Catalog):
-    check_scopes_unchanged(indexed_sanctions(catalog), catalog)
-
-
-def test_dataset_moving_scope_rejected():
-    catalog = catalog_loading({**SANCTIONS, "load": False}, DEFAULT)
-    with pytest.raises(YenteConfigError, match="indexed in the scope 'sanctions'"):
-        check_scopes_unchanged(indexed_sanctions(catalog), catalog)
 
 
 def searched(indexed: IndexedCatalog, query) -> list[tuple[str, str | None]]:

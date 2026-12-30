@@ -13,7 +13,6 @@ from yente import settings
 from yente.data import refresh_catalog
 from yente.data.dataset import Dataset
 from yente.data.manifest import Catalog, Manifest
-from yente.exc import YenteConfigError
 from yente.provider import SearchProvider
 from yente.search.indexer import update_index
 from yente.search.scope_snapshot import ScopeSnapshot, get_snapshots
@@ -150,26 +149,14 @@ async def alias_scopes(provider: SearchProvider) -> list[str]:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("zala_move")
-async def test_index_update_skipped_when_dataset_moves_scope(
-    search_provider: SearchProvider,
-):
+async def test_index_update_with_dataset_moving_scope(search_provider: SearchProvider):
+    """zala moves from zala_scope to a scope of its own in one manifest
+    change: its new index is built and the old one deleted."""
     with capture_logs() as logs:
         async with patch_yente_catalog(ZALA_MANIFEST):
             await update_index()
-    assert await alias_scopes(search_provider) == ["zala_scope"]
-    [error] = [log for log in logs if log["log_level"] == "error"]
-    assert error["event"] == "Invalid manifest, skipping index update"
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("zala_move")
-async def test_dataset_moves_scope_in_two_steps(search_provider: SearchProvider):
-    async with patch_yente_catalog(Manifest.model_validate({"datasets": []})):
-        await update_index()
-    assert await alias_scopes(search_provider) == []
-    async with patch_yente_catalog(ZALA_MANIFEST):
-        await update_index()
     assert await alias_scopes(search_provider) == ["zala"]
+    assert [log for log in logs if log["log_level"] == "error"] == []
 
 
 @pytest.fixture
@@ -182,19 +169,8 @@ def moved_manifest(tmp_path, monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("zala_move", "moved_manifest")
-async def test_refresh_rejects_dataset_moving_scope_at_startup(monkeypatch):
+async def test_refresh_accepts_dataset_moving_scope(monkeypatch):
     monkeypatch.setattr(yente.data, "_available_catalog", None)
-    with pytest.raises(YenteConfigError, match="indexed in the scope 'zala_scope'"):
-        await refresh_catalog()
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("zala_move", "moved_manifest")
-async def test_refresh_keeps_catalog_when_dataset_moves_scope(monkeypatch):
-    previous = Catalog(Dataset, {})
-    monkeypatch.setattr(yente.data, "_available_catalog", previous)
-    with capture_logs() as logs:
-        await refresh_catalog()
-    assert yente.data._available_catalog is previous
-    [error] = [log for log in logs if log["log_level"] == "error"]
-    assert error["event"] == "Invalid manifest, keeping the previous catalog"
+    await refresh_catalog()
+    assert yente.data._available_catalog is not None
+    assert yente.data._available_catalog.require("zala").model.load

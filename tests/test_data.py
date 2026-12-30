@@ -5,6 +5,7 @@ import yaml
 from followthemoney import model
 from followthemoney.names import entity_names
 from rigour.names import NamePartTag
+from structlog.testing import capture_logs
 
 import yente.data
 from yente import settings
@@ -236,11 +237,11 @@ CATALOG_URL = "https://data.example.com/datasets/latest/index.json"
     ],
 )
 async def test_catalog_with_overlapping_scopes(manifest, dataset):
-    with (
-        patch_catalog_response(OVERLAPPING_CATALOG),
-        pytest.raises(YenteConfigError, match=dataset),
-    ):
+    with patch_catalog_response(OVERLAPPING_CATALOG), capture_logs() as logs:
         await Catalog.load(Manifest.model_validate(manifest))
+    [warning] = [log for log in logs if log["log_level"] == "warning"]
+    assert warning["event"] == "Datasets would be indexed in more than one scope"
+    assert dataset in warning["datasets"]
 
 
 @pytest.mark.asyncio
@@ -271,8 +272,9 @@ async def test_catalog_with_overlapping_scopes(manifest, dataset):
     ],
 )
 async def test_catalog_with_disjoint_scopes(manifest):
-    with patch_catalog_response(OVERLAPPING_CATALOG):
+    with patch_catalog_response(OVERLAPPING_CATALOG), capture_logs() as logs:
         await Catalog.load(Manifest.model_validate(manifest))
+    assert [log for log in logs if log["log_level"] == "warning"] == []
 
 
 @pytest.mark.asyncio
@@ -413,21 +415,17 @@ def test_expand_dates():
 
 
 @pytest.fixture
-def overlapping_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A manifest that loads a collection over a dataset it also loads."""
-    manifest = {
-        "datasets": [
-            indexable("watchlist", "blocklist") | {"load": True},
-            indexable("blocklist"),
-        ]
-    }
+def invalid_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A manifest with a collection including a dataset no loaded scope
+    indexes."""
+    manifest = {"datasets": [{"name": "full", "children": ["blocklist"]}]}
     path = tmp_path / "manifest.yml"
     path.write_text(yaml.safe_dump(manifest))
     monkeypatch.setattr(settings, "MANIFEST", str(path))
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("overlapping_manifest")
+@pytest.mark.usefixtures("invalid_manifest")
 async def test_refresh_with_invalid_manifest_at_startup(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -437,7 +435,7 @@ async def test_refresh_with_invalid_manifest_at_startup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("overlapping_manifest")
+@pytest.mark.usefixtures("invalid_manifest")
 async def test_refresh_with_invalid_manifest_keeps_previous_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ):

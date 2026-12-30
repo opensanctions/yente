@@ -293,8 +293,9 @@ def check_matcher_options(
         503: {
             "model": ErrorResponse,
             "description": "Temporarily unavailable, e.g. while the indexes "
-            "change, or before every dataset of a collection the query names is "
-            "indexed. The request can be retried.",
+            "change, before every dataset of a collection the query names is "
+            "indexed, or until indexes built by an older yente are rebuilt. The "
+            "request can be retried.",
         },
     },
 )

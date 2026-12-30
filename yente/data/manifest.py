@@ -7,6 +7,9 @@ from pydantic import BaseModel, field_validator
 from yente.data.dataset import Dataset
 from yente.data.loader import load_yaml_url
 from yente.exc import YenteConfigError
+from yente.logs import get_logger
+
+log = get_logger(__name__)
 
 
 class CatalogManifest(BaseModel):
@@ -101,7 +104,7 @@ class Catalog(DataCatalog[Dataset]):
                 raise YenteConfigError(f"Duplicate dataset name: {dataset_name!r}")
             catalog.make_dataset(dataset_spec)
 
-        check_scopes_disjoint(catalog)
+        warn_overlapping_scopes(catalog)
         check_manifest_collections(catalog)
         return catalog
 
@@ -117,19 +120,24 @@ def loaded_scopes(catalog: Catalog) -> list[Dataset]:
     ]
 
 
-def check_scopes_disjoint(catalog: Catalog) -> None:
-    """Reject a catalog that would index a dataset in more than one scope, so
-    that the index serving a dataset is never ambiguous. A dataset under two
-    collections within one scope is indexed once."""
-    scope_of: dict[str, str] = {}
+def warn_overlapping_scopes(catalog: Catalog) -> None:
+    """Warn about datasets the catalog would index in more than one scope.
+    Overlap isn't rejected: the collections of a remote catalog change without
+    the manifest changing, and rejecting would stop index updates. See
+    plans/adr/0003-log-overlapping-scopes-rather-than-reject.md. A dataset
+    under two collections within one scope is indexed once."""
+    scopes_of: dict[str, list[str]] = {}
     for scope in loaded_scopes(catalog):
         for dataset in scope.datasets:
-            other = scope_of.setdefault(dataset.name, scope.name)
-            if other != scope.name:
-                raise YenteConfigError(
-                    f"Dataset {dataset.name!r} would be indexed in more than "
-                    f"one scope: {other!r} and {scope.name!r}"
-                )
+            scopes_of.setdefault(dataset.name, []).append(scope.name)
+    overlapping = {
+        name: scopes for name, scopes in sorted(scopes_of.items()) if len(scopes) > 1
+    }
+    if overlapping:
+        log.warning(
+            "Datasets would be indexed in more than one scope",
+            datasets=overlapping,
+        )
 
 
 def manifest_collections(catalog: Catalog) -> list[Dataset]:

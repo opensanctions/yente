@@ -7,7 +7,6 @@ from structlog.stdlib import BoundLogger
 from yente import settings
 from yente.data.manifest import Catalog, Manifest
 from yente.exc import YenteConfigError
-from yente.provider import get_provider
 
 log: BoundLogger = structlog.get_logger(__name__)
 lock = asyncio.Lock()
@@ -29,14 +28,9 @@ async def get_available_catalog() -> Catalog:
 async def refresh_catalog() -> None:
     global _available_catalog
     log.info("Refreshing manifest/catalog...", catalog=_available_catalog)
-    # Imported here because the indexed catalog depends on this module.
-    from yente.search.indexed_catalog import check_indexed_scopes
-
     try:
         manifest = await Manifest.load(settings.MANIFEST)
-        catalog = await Catalog.load(manifest)
-        await check_indexed_scopes(await get_provider(), catalog)
-        _available_catalog = catalog
+        _available_catalog = await Catalog.load(manifest)
     except httpx.HTTPError as exc:
         log.exception(f"Metadata fetch error ({exc.request.url})")
     except YenteConfigError:

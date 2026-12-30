@@ -21,9 +21,15 @@ it. A manifest collection's children resolve to the datasets of the same
 names. The leaf datasets the query selects are then attributed to the indexes
 that contain them.
 
-The available catalog rejects manifests that would index a dataset in more
-than one scope, so a dataset name is in at most one snapshot. A name in more
-than one snapshot is logged as an error, and the first snapshot defines it.
+A dataset can be in more than one snapshot, e.g. while it moves to another
+scope in the remote catalog: see
+plans/adr/0003-log-overlapping-scopes-rather-than-reject.md. That's logged as a
+warning. The first snapshot defines it, and it's searched in each index
+containing it.
+
+Indexes get a snapshot when they're built, so an index without one, e.g. one
+built by an older yente before the first reindex after an upgrade, fails
+queries until it's rebuilt.
 """
 
 import asyncio
@@ -41,10 +47,10 @@ from followthemoney.dataset import Dataset as FTMDataset
 
 from yente import settings
 from yente.data import get_available_catalog
-from yente.data.manifest import Catalog, loaded_scopes, manifest_collections
-from yente.exc import YenteConfigError
+from yente.data.manifest import Catalog, manifest_collections
 from yente.logs import get_logger
 from yente.provider import SearchProvider
+from yente.provider.exc import SearchProviderUnavailableError
 from yente.search.scope_snapshot import ScopeSnapshot, get_snapshots, snapshot_dataset
 
 log = get_logger(__name__)
@@ -66,6 +72,15 @@ class DatasetsNotIndexedError(Exception):
     def __init__(self, names: set[str]) -> None:
         self.names = names
         super().__init__("Datasets are not indexed yet: " + ", ".join(sorted(names)))
+
+
+class IndexWithoutSnapshotError(SearchProviderUnavailableError):
+    """An index behind the alias has no scope snapshot, so the datasets it
+    contains aren't known until it's rebuilt."""
+
+    def __init__(self, index: str) -> None:
+        self.index = index
+        super().__init__(f"Index has no scope snapshot: {index}")
 
 
 class IndexedCatalog:
@@ -128,7 +143,7 @@ class IndexedCatalog:
         counts = Counter(ds["name"] for s in snapshots for ds in s.catalog["datasets"])
         duplicated = sorted(name for name, count in counts.items() if count > 1)
         if duplicated:
-            log.error(
+            log.warning(
                 "Datasets are in more than one index",
                 datasets=duplicated,
                 indices=[s.index for s in snapshots],
@@ -196,35 +211,6 @@ def scope_version(snapshot: ScopeSnapshot) -> str | None:
     return None
 
 
-def check_scopes_unchanged(indexed: IndexedCatalog, catalog: Catalog) -> None:
-    """Reject a catalog that would index a dataset in another scope than the
-    one it's indexed in. Otherwise, while the new scope's index has joined the
-    alias and the old one hasn't been removed yet, the dataset is in both.
-    Moving a dataset to another scope takes two manifest changes: one that
-    stops loading the old scope, and once its index is removed, one that loads
-    the new scope."""
-    for scope in loaded_scopes(catalog):
-        for dataset in scope.datasets:
-            current = indexed.indexed_in.get(dataset.name)
-            if current is None or current[0] == scope.name:
-                continue
-            indexed_scope, index = current
-            raise YenteConfigError(
-                f"Dataset {dataset.name!r} is indexed in the scope "
-                f"{indexed_scope!r} ({index}). It can't be loaded in the scope "
-                f"{scope.name!r} until a manifest without {indexed_scope!r} "
-                f"has been indexed and that index removed."
-            )
-
-
-async def check_indexed_scopes(provider: SearchProvider, catalog: Catalog) -> None:
-    """check_scopes_unchanged against the indexes behind the alias now."""
-    alias_indices = await provider.get_alias_indices(settings.ENTITY_INDEX)
-    indices = tuple(sorted(alias_indices))
-    indexed = await build_indexed_catalog(provider, indices, catalog)
-    check_scopes_unchanged(indexed, catalog)
-
-
 async def build_indexed_catalog(
     provider: SearchProvider, indices: tuple[str, ...], available: Catalog
 ) -> IndexedCatalog:
@@ -233,8 +219,7 @@ async def build_indexed_catalog(
     for index in indices:
         snapshot = found.get(index)
         if snapshot is None:
-            log.warning("Index has no scope snapshot", index=index)
-            continue
+            raise IndexWithoutSnapshotError(index)
         snapshots.append(snapshot)
     return IndexedCatalog(indices, available, snapshots)
 

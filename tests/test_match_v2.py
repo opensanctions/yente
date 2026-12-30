@@ -616,11 +616,10 @@ async def match_v2_without_snapshots(match_v2_dataset, search_provider: SearchPr
 def test_dataset_query_without_snapshots():
     with capture_logs() as logs:
         resp = post({"query": QUERY_PERSON, "filters": {"datasets": ["alpha"]}})
-    assert resp.status_code == 422
-    [error] = resp.json()["detail"]
-    assert error["msg"] == "Unknown dataset: 'alpha'"
-    events = [log["event"] for log in logs]
-    assert "Index has no scope snapshot" in events
+    assert resp.status_code == 503
+    assert resp.json()["detail"].startswith("Index has no scope snapshot: ")
+    [error] = [log for log in logs if log["log_level"] == "error"]
+    assert error["event"].startswith("App error 503: Index has no scope snapshot")
 
 
 @pytest_asyncio.fixture
